@@ -1,31 +1,29 @@
-# Memo - Windows 会议纪要应用 / Meeting Minutes App
+# Memo - Windows 会议纪要应用
 
-[中文](#中文) | [English](#english)
+[中文](./README.md) | [English](./README.en.md)
 
----
+捕获系统音频和麦克风输入，实时转写，AI 生成结构化会议纪要。后端使用 **Rust** 实现（v2 起替代原 Python 后端，功能与接口保持不变）。
 
-## 中文
+## 功能
 
-捕获系统音频和麦克风输入，实时转写，AI 生成结构化会议纪要。
-
-### 功能
-
-- **双通道音频捕获**：同时录制系统播放音（WASAPI loopback）和麦克风输入，自动混合
-- **多策略音频分段**：支持 VAD（语音活动检测）/ Hybrid（VAD + 最大时长）/ Fixed（固定时长）三种分段策略，录制前可配置
+- **双通道音频捕获**：同时录制系统播放音（WASAPI loopback）和麦克风输入，自动混合；单路设备打不开时自动回退到其他可用设备
+- **多策略音频分段**：VAD（语音活动检测）/ Hybrid（VAD + 最大时长）/ Fixed（固定时长）三种分段策略，录制前可配置；VAD 不可用时自动降级为 Fixed
 - **实时语音转写**：通过 OpenAI 兼容 STT API 云端转写，支持中文/英文/自动检测
 - **三层 ASR 输出校验**：过滤纯标点、乱码（有效字符占比 < 30%）、幻觉输出（超 35 字/秒）
-- **说话人分离**：基于能量和过零率的轻量聚类，最多区分 4 位发言人
+- **声纹说话人识别**：GE2E d-vector 声纹嵌入 + 在线增量聚类（双门限），录音结束后全局层次聚类（AHC）重新校正标签
 - **AI 会议纪要**：调用 OpenAI 兼容 LLM API 生成结构化纪要（摘要 / 关键讨论点 / 行动项 / 下一步），自动生成会议标题
-- **长文本分段处理**：超长转写文本自动分段摘要后汇总
-- **音频导入**：支持导入 WAV/MP3/M4A/FLAC/OGG 文件生成纪要
-- **重转写版本管理**：对完整音频文件重新转写（短音频整段 + 句子拆分，长音频滑动窗口），结果存入新版本，不覆盖原有转写
+- **长文本分段处理**：超长转写分段摘要后汇总；推理型模型预算不足时加预算重试，连续失败时降级为截断单次生成
+- **截断 JSON 抢救**：LLM 输出被截断时尽力修复 JSON，无法解析时明确报错（不伪造纪要）
+- **音频导入**：导入 WAV 文件（16 kHz 单声道 16-bit 最佳）生成纪要
+- **重转写版本管理**：对完整录音重新转写（短音频整段 + 按句拆分，长音频滑动窗口），结果存入新版本，不覆盖原转写
 - **设备信号扫描**：录制前扫描所有音频设备信号强度，录制中支持手动切换设备
-- **双模式 VAD 引擎**：Silero VAD（高精度，需 PyTorch）+ 能量检测 VAD（基础回退），应用内一键安装 PyTorch
-- **多语言支持**：界面中英文切换，LLM 纪要输出语言可配置（中文/英文）
-- **导出功能**：会议纪要支持导出 Markdown / TXT 格式
+- **内置 VAD / 声纹模型**：Silero VAD 与声纹编码器以 ONNX 模型随安装包分发，开箱即用，无需安装 Python / PyTorch；模型加载失败时自动降级（能量 VAD / 顺序标签）
+- **任务失败反馈**：重新生成 / 重新转写失败时展示具体原因；应用重启后自动重置遗留的处理中任务
+- **多语言支持**：界面中英文切换，纪要输出语言可配置（中文/英文）
+- **导出功能**：会议纪要支持导出 Markdown / TXT
 - **系统托盘**：最小化到托盘，托盘菜单快捷开始录制
 
-### 技术栈
+## 技术栈
 
 | 层 | 技术 |
 |---|------|
@@ -34,50 +32,52 @@
 | 路由 | React Router (HashRouter) |
 | 国际化 | i18next + react-i18next |
 | 波形可视化 | wavesurfer.js |
-| 后端 | Python FastAPI + WebSocket + Uvicorn |
-| 音频 | soundcard (WASAPI loopback) + Silero VAD (PyTorch) |
+| 后端 | Rust：axum (HTTP + WebSocket) + tokio |
+| 音频 | WASAPI（`wasapi` crate，loopback + 采集端点） |
+| VAD / 声纹 | ONNX Runtime（`ort` crate）：Silero VAD + Resemblyzer GE2E 声纹编码器 |
 | STT | OpenAI 兼容 API（whisper-1 / SenseVoiceSmall 等） |
 | LLM | OpenAI 兼容 API（gpt-4o-mini / deepseek-chat / qwen-plus 等） |
-| 数据库 | SQLite (aiosqlite, WAL 模式) |
-| 打包 | electron-builder (NSIS) + PyInstaller |
+| 数据库 | SQLite（rusqlite，bundled，WAL 模式） |
+| 打包 | electron-builder (NSIS) + cargo（单个 `backend.exe` + ONNX 模型） |
 
-### 架构
+## 架构
 
 ```
-┌─────────────────────────────────────────────────────┐
-│ Electron 主进程 (electron/main.ts)                   │
-│  窗口管理 · 系统托盘 · IPC 桥接 · Python 进程生命周期  │
-└──────────┬──────────────────────────────┬────────────┘
-           │ preload (contextIsolation)    │ spawn
+┌──────────────────────────────────────────────────────┐
+│ Electron 主进程 (electron/main.ts)                    │
+│  窗口管理 · 系统托盘 · IPC 桥接 · 后端进程生命周期       │
+└──────────┬──────────────────────────────┬─────────────┘
+           │ preload (contextIsolation)    │ spawn (backend-bridge.ts)
            ▼                              ▼
-┌─────────────────────┐         ┌─────────────────────┐
-│ React 渲染进程       │  HTTP   │ Python 后端          │
-│ (src/App.tsx)       │  REST   │ (backend/main.py)   │
-│  Dashboard          │ ◄────► │  FastAPI + Uvicorn   │
-│  Recording          │         │  127.0.0.1:8765      │
-│  MeetingDetail      │  WS     │                      │
-│  Settings           │ ◄─────► │  音频采集 → VAD →   │
-└─────────────────────┘         │  STT → 说话人分离 →  │
-                                 │  LLM 纪要生成        │
-                                 └─────────────────────┘
+┌─────────────────────┐         ┌──────────────────────────┐
+│ React 渲染进程       │  HTTP   │ Rust 后端 (backend/)      │
+│ (src/App.tsx)       │  REST   │  axum + tokio             │
+│  Dashboard          │ ◄─────► │  127.0.0.1:8765（动态端口）│
+│  Recording          │         │                           │
+│  MeetingDetail      │  WS     │  WASAPI 采集 → Silero VAD │
+│  Settings           │ ◄─────► │  → STT → 声纹说话人识别 → │
+└─────────────────────┘         │  LLM 纪要生成              │
+                                └──────────────────────────┘
 ```
 
 - **前端**通过 `window.electronAPI` 获取后端 URL，不硬编码地址
-- **后端**为独立 Python 进程，通过本地 HTTP + WebSocket 通信
-- **双 WebSocket**：`/ws/transcript/{id}` 实时转写推送，`/ws/minutes/{id}` 纪要生成进度推送
+- **后端**为独立 Rust 进程（`backend.exe`），通过本地 HTTP + WebSocket 通信
+- **双 WebSocket**：`/ws/transcript/{id}` 实时转写及事件推送，`/ws/minutes/{id}` 纪要连接保活
 
-### 快速开始
+后端模块与设计细节见 [docs/rust-backend.md](./docs/rust-backend.md)。
 
-#### 环境要求
+## 快速开始
 
-- Node.js 20+
-- Python 3.11–3.13（不支持 3.14+）
+### 环境要求
+
 - Windows 10/11
-- FFmpeg（音频导入转码，可选）
+- Node.js 20+
+- Rust stable（≥ 1.88，MSVC 工具链，通过 [rustup](https://rustup.rs) 安装）
+- 无需 Python / PyTorch（旧 Python 后端保留在 `legacy/backend-python/` 仅供参考）
 
-#### 开发
+### 开发
 
-```bash
+```powershell
 # 1. 克隆仓库
 git clone https://github.com/alickjoe/memo-app.git
 cd memo-app
@@ -85,19 +85,22 @@ cd memo-app
 # 2. 安装前端依赖
 npm install
 
-# 3. 一键启动（自动创建 venv + 安装依赖 + 启动前后端）
+# 3. 一键启动（cargo 编译后端 → 启动后端 → 启动 Electron）
 .\dev.ps1
 
-# 或者分别启动：
-.venv\Scripts\python backend/main.py    # 启动后端
-npm run dev                              # 启动前端 + Electron (新终端)
-
-# dev.ps1 也支持单独启动：
+# 可选参数
 .\dev.ps1 -BackendOnly                   # 仅后端
-.\dev.ps1 -FrontendOnly                  # 仅前端
+.\dev.ps1 -FrontendOnly                  # 仅前端（假设后端已运行）
+.\dev.ps1 -Release                       # 以 release 配置编译后端
+
+# 或分别启动
+cargo run --manifest-path backend/Cargo.toml   # 启动后端（默认端口 8765）
+npm run dev                                    # 启动前端 + Electron（新终端）
 ```
 
-#### 配置 API Key
+`npm run dev` 时若 8765 端口已有后端则直接复用；否则 Electron 会自动启动 `backend/target/{release,debug}/backend.exe`，都不存在时执行 `cargo run --release`。
+
+### 配置 API Key
 
 在应用内 **设置** 页面配置（推荐），或通过环境变量：
 
@@ -110,405 +113,129 @@ npm run dev                              # 启动前端 + Electron (新终端)
 
 STT 和 LLM 支持独立的 API Key / Base URL / Model 配置，兼容任意 OpenAI 接口服务（OpenRouter、DeepSeek、Qwen 等）。
 
-#### 打包
+其他后端环境变量：`BACKEND_PORT`（监听端口，默认 8765）、`DATA_DIR`（数据目录，默认 `~/.memo`）、`MEMO_MODELS_DIR`（ONNX 模型目录）、`RUST_LOG`（日志级别，默认 `info`）。
 
-```bash
-# 完整构建（Python 后端 + 前端 + Electron 安装包）
+### 打包
+
+```powershell
+# 完整构建（Rust 后端 + 前端 + Electron 安装包）
 .\build\build-electron.ps1
 
-# 仅构建 Python 后端（PyInstaller 打包为 backend.exe）
-.\build\build-python.ps1
+# 仅构建 Rust 后端（输出 backend-dist\backend.exe + backend-dist\models\*.onnx）
+.\build\build-backend.ps1
 
-# 或使用 npm 脚本
+# 或使用 npm 脚本（需先执行 build-backend.ps1）
 npm run electron:build    # tsc + vite build + electron-builder
 ```
 
-安装包输出在 `release/` 目录。安装路径 `%LOCALAPPDATA%\MemoApp`，无需管理员权限。
+安装包输出在 `release/` 目录。安装时无需下载任何依赖（不再有 PyTorch 安装步骤）。
 
-#### 发布
+### 发布
 
 推送语义化版本 tag 即可触发 GitHub Actions 自动构建并发布 Release：
 
 ```bash
-git tag v1.2.1
+git tag v2.0.0
 git push origin main --tags
 ```
 
-### 项目结构
+## 项目结构
 
 ```
 memo-app/
-├── electron/                  # Electron 主进程
+├── electron/                   # Electron 主进程
 │   ├── main.ts                 # 应用入口、窗口管理、IPC 注册
 │   ├── preload.ts              # 预加载脚本（contextIsolation 安全边界）
 │   ├── tray.ts                 # 系统托盘（菜单 + 录制状态图标）
-│   ├── ipc-handlers.ts         # IPC 消息处理（文件选择、后端管理等）
-│   └── python-bridge.ts        # Python 进程生命周期管理
+│   ├── ipc-handlers.ts         # IPC 消息处理
+│   └── backend-bridge.ts       # Rust 后端进程生命周期（端口分配、健康检查、优雅关闭）
 ├── src/                        # React 前端
 │   ├── App.tsx                 # 路由配置（HashRouter 四页面）
-│   ├── pages/                  # 页面组件
-│   │   ├── Dashboard.tsx       # 首页（会议列表 + 录音入口 + 拖拽导入）
-│   │   ├── Recording.tsx       # 录制页（实时转写 + 设备面板 + 波形）
-│   │   ├── MeetingDetail.tsx   # 会议详情（纪要 + 转写 + 重转写）
-│   │   └── Settings.tsx        # 设置（API 配置 + 设备 + VAD + 录音默认）
+│   ├── pages/                  # Dashboard / Recording / MeetingDetail / Settings
 │   ├── components/             # UI 组件
-│   │   ├── AudioSourcePanel.tsx
-│   │   ├── MeetingCard.tsx
-│   │   ├── MinutesPanel.tsx
-│   │   ├── StartRecordingDialog.tsx
-│   │   ├── TranscriptStream.tsx
-│   │   └── WaveformVisualizer.tsx
 │   ├── stores/                 # Zustand 状态管理
-│   │   ├── meetings.ts
-│   │   ├── recording.ts
-│   │   └── settings.ts
-│   ├── services/               # API 调用封装
-│   │   ├── api.ts              # REST API 封装
-│   │   └── websocket.ts        # WebSocket 连接管理
-│   ├── i18n/                   # 国际化
-│   │   └── config.ts           # 中英文翻译资源
-│   └── types/
-│       └── electron.d.ts       # Electron API 类型声明
-├── backend/                    # Python 后端
-│   ├── main.py                 # FastAPI 入口 + 所有路由 + 音频流水线
-│   ├── audio/
-│   │   ├── capture.py          # WASAPI 双通道捕获 + 设备切换
-│   │   ├── mixer.py            # 音频混音
-│   │   └── vad.py              # Silero VAD + 能量 VAD 降级
-│   ├── stt/
-│   │   └── engine.py           # 云端 STT + 输出校验 + 文件级转写
-│   ├── diarization/
-│   │   └── speaker.py          # 说话人分离（能量 + 过零率聚类）
-│   ├── llm/
-│   │   ├── summarizer.py       # LLM 纪要生成 + 长文本分段 + 标题生成
-│   │   └── prompts.py          # System/User prompt 模板
-│   ├── storage/
-│   │   ├── db.py               # SQLite 连接管理 + Schema 初始化
-│   │   └── models.py           # 数据模型
-│   ├── tests/                  # 后端测试 (pytest + asyncio)
-│   └── requirements.txt
-├── build/                      # 构建脚本
-│   ├── build-electron.ps1      # 完整构建（Node + Python + Electron）
-│   ├── build-python.ps1        # PyInstaller 后端打包
-│   ├── install-torch.ps1       # PyTorch 安装脚本（随安装包分发）
-│   ├── generate-icons.py       # 图标生成
-│   └── installer.nsh           # NSIS 安装向导自定义脚本
-├── assets/                     # 应用图标 + 托盘图标 + NSIS 脚本
-├── .github/workflows/          # CI/CD
-│   ├── lint.yml                 # Lint workflow（前端 ESLint/TS/Vitest + 后端 Ruff/pytest）
-│   └── build.yml                # Build & Release workflow（构建 + 安装包 + GitHub Release）
+│   ├── services/               # api.ts (REST) / websocket.ts (WS)
+│   ├── i18n/config.ts          # 中英文翻译资源
+│   └── types/electron.d.ts     # Electron API 类型声明
+├── backend/                    # Rust 后端（Cargo crate: memo-backend，二进制 backend）
+│   ├── Cargo.toml / Cargo.lock
+│   ├── src/
+│   │   ├── main.rs             # 入口：日志、模型加载、HTTP 服务
+│   │   ├── routes.rs           # 全部 REST + WebSocket 路由
+│   │   ├── pipeline.rs         # 实时分段流水线、重转写、导入、纪要生成
+│   │   ├── state.rs / config.rs / ws.rs / db.rs / wav.rs / onnx.rs
+│   │   ├── audio/              # capture.rs（双通道采集）、device.rs、wasapi_backend.rs、vad.rs
+│   │   ├── stt.rs              # 云端 STT + 输出校验 + 文件级转写
+│   │   ├── llm/                # summarizer.rs（纪要/分段/抢救解析/标题）、prompts.rs
+│   │   └── diarization/        # embedding.rs（mel + ONNX）、speaker.rs（在线聚类）、recluster.rs（AHC）
+│   ├── models/                 # silero_vad.onnx、voice_encoder.onnx（随安装包分发）
+│   ├── scripts/export_models.py# 模型导出 / 对齐基准生成脚本（来源可追溯）
+│   └── tests/                  # api.rs 集成测试 + fixtures（Python 声纹对齐基准）
+├── legacy/backend-python/      # 旧 Python 后端（仅参考，不参与构建）
+├── build/                      # build-electron.ps1、build-backend.ps1、generate-icons.py
+├── assets/                     # 应用图标、托盘图标、NSIS 脚本
+├── docs/                       # 设计文档（中英双语）
+├── .github/workflows/          # lint.yml、build.yml
 ├── dev.ps1                     # 一键开发启动脚本
 ├── electron-builder.yml        # electron-builder 打包配置
-├── ruff.toml                   # Python lint 配置
 └── package.json
 ```
 
-### 数据存储
+## 数据存储
 
 | 类型 | 路径 | 说明 |
 |------|------|------|
-| 数据库 | `~/.memo/memo.db` | SQLite，WAL 模式 |
+| 数据库 | `~/.memo/memo.db` | SQLite，WAL 模式（与 Python 版本格式兼容，升级无需迁移） |
 | 录音文件 | `~/.memo/recordings/{meeting_id}.wav` | 16kHz mono 16-bit |
 | 后端日志 | `~/.memo/logs/backend.log` | 每次启动覆盖 |
 | 前端日志 | `~/.memo/logs/frontend.log` | 每次启动覆盖 |
 
-可通过 `DATA_DIR` 环境变量自定义数据目录。
+可通过 `DATA_DIR` 环境变量自定义数据目录（日志目录固定在 `~/.memo/logs`）。
 
-### CI/CD
-
-两个 GitHub Actions workflow：
+## CI/CD
 
 | Workflow | 触发条件 | 内容 |
 |----------|---------|------|
-| **Lint** | push/PR to main | 前端：ESLint + tsc + Vitest；后端：Ruff + pytest |
-| **Build & Release** | push to main / tag `v*.*.*` / PR to main | PyInstaller 后端打包 + Vite 前端构建 + electron-builder NSIS 安装包 + GitHub Release |
+| **Lint** | push/PR to main | `frontend-lint`：ESLint + tsc + Vitest；`backend-lint`：cargo fmt + clippy + cargo test（Linux） |
+| **Build & Release** | push to main / tag `v*.*.*` / PR to main | `build`：Windows 上 clippy + cargo test（含 WASAPI 与 ONNX）→ cargo release 构建 → Vite 前端 → electron-builder NSIS 安装包 → tag 时发布 GitHub Release |
 
 CI 检查与本地等价命令：
 
 | CI 检查 | 本地等价命令 |
 |---------|-------------|
 | `frontend-lint` | `npm run lint && npm run typecheck && npm run test` |
-| `backend-lint` | `cd backend; ruff check backend/ && pytest` |
-| `build` | `npm run build && npx electron-builder` |
+| `backend-lint` | `cd backend; cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test` |
+| `build` | `.\build\build-backend.ps1; npm run build; npx electron-builder` |
 
-### 开发命令
+## 开发命令
 
-```bash
+```powershell
 # 开发
-.\dev.ps1                       # 一键启动 venv + 后端 + Electron (推荐)
-npm run dev                     # 仅前端 + Electron (假设后端已运行)
+.\dev.ps1                       # 一键启动 后端 + Electron（推荐）
+npm run dev                     # 仅前端 + Electron（假设后端已运行）
 
-# Lint / 类型检查（代码变更后必须执行）
+# 前端 Lint / 类型检查（代码变更后必须执行）
 npm run precommit               # eslint + tsc --noEmit
-npm run lint                    # 仅 eslint
-npm run typecheck               # 仅 tsc --noEmit
 npm run test                    # Vitest 前端测试
 
-# Python
-cd backend; pytest              # 后端测试 (asyncio_mode=auto)
-ruff check backend/             # Python lint
+# Rust 后端
+cd backend
+cargo fmt                       # 格式化
+cargo clippy --all-targets -- -D warnings
+cargo test                      # 单元测试 + API/流水线集成测试
 
 # 构建
 npm run build                   # tsc + vite build
 npm run electron:build          # 构建 + electron-builder 打包
 ```
 
-### 许可证
+## 第三方模型
 
-MIT
+| 模型 | 来源 | 许可证 |
+|------|------|--------|
+| `backend/models/silero_vad.onnx` | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | MIT |
+| `backend/models/voice_encoder.onnx` | [resemble-ai/Resemblyzer](https://github.com/resemble-ai/Resemblyzer) 预训练 GE2E 编码器导出 | Apache-2.0 |
 
----
-
-## English
-
-Capture system audio and microphone input, real-time transcription, AI-generated structured meeting minutes.
-
-### Features
-
-- **Dual-channel audio capture**: Simultaneously record system playback audio (WASAPI loopback) and microphone input, auto-mixed
-- **Multi-strategy audio segmentation**: Supports VAD (Voice Activity Detection) / Hybrid (VAD + max duration) / Fixed (fixed duration) strategies, configurable before recording
-- **Real-time speech-to-text**: Cloud transcription via OpenAI-compatible STT API, supports Chinese/English/auto-detect
-- **Three-layer ASR output validation**: Filters punctuation-only, gibberish (meaningful char ratio < 30%), and hallucinated output (> 35 chars/sec)
-- **Speaker diarization**: Lightweight clustering based on energy and zero-crossing rate, up to 4 speakers
-- **AI meeting minutes**: Generate structured minutes via OpenAI-compatible LLM API (summary / key points / action items / next steps), with auto-generated meeting titles
-- **Long text chunked processing**: Long transcripts are automatically chunked, summarized, and consolidated
-- **Audio import**: Import WAV/MP3/M4A/FLAC/OGG files to generate minutes
-- **Re-transcription versioning**: Re-transcribe full audio files (short audio: whole-file + sentence splitting; long audio: sliding window), results stored as new versions without overwriting existing transcripts
-- **Device signal scanning**: Scan all audio device signal levels before recording; switch devices manually during recording
-- **Dual-mode VAD engine**: Silero VAD (high accuracy, requires PyTorch) + energy-based VAD (basic fallback), install PyTorch in-app with one click
-- **Multi-language support**: Toggle UI between Chinese/English, configurable LLM output language (Chinese/English)
-- **Export**: Export meeting minutes as Markdown / TXT
-- **System tray**: Minimize to tray, tray menu for quick recording start
-
-### Tech Stack
-
-| Layer | Technology |
-|---|------|
-| Frontend | Electron 31 + React 18 + TypeScript + Vite + TailwindCSS |
-| State management | Zustand |
-| Routing | React Router (HashRouter) |
-| i18n | i18next + react-i18next |
-| Waveform visualization | wavesurfer.js |
-| Backend | Python FastAPI + WebSocket + Uvicorn |
-| Audio | soundcard (WASAPI loopback) + Silero VAD (PyTorch) |
-| STT | OpenAI-compatible API (whisper-1 / SenseVoiceSmall, etc.) |
-| LLM | OpenAI-compatible API (gpt-4o-mini / deepseek-chat / qwen-plus, etc.) |
-| Database | SQLite (aiosqlite, WAL mode) |
-| Packaging | electron-builder (NSIS) + PyInstaller |
-
-### Architecture
-
-```
-┌─────────────────────────────────────────────────────┐
-│ Electron Main Process (electron/main.ts)             │
-│  Window · Tray · IPC Bridge · Python Lifecycle       │
-└──────────┬──────────────────────────────┬────────────┘
-           │ preload (contextIsolation)    │ spawn
-           ▼                              ▼
-┌─────────────────────┐         ┌─────────────────────┐
-│ React Renderer       │  HTTP   │ Python Backend        │
-│ (src/App.tsx)       │  REST   │ (backend/main.py)   │
-│  Dashboard          │ ◄────► │  FastAPI + Uvicorn   │
-│  Recording          │         │  127.0.0.1:8765      │
-│  MeetingDetail      │  WS     │                      │
-│  Settings           │ ◄─────► │  Audio Capture →     │
-└─────────────────────┘         │  VAD → STT →         │
-                                 │  Diarization →      │
-                                 │  LLM Minutes         │
-                                 └─────────────────────┘
-```
-
-- **Frontend** obtains backend URL via `window.electronAPI`, no hardcoded addresses
-- **Backend** runs as an independent Python process, communicating via local HTTP + WebSocket
-- **Dual WebSocket**: `/ws/transcript/{id}` for real-time transcription push, `/ws/minutes/{id}` for minutes generation progress push
-
-### Quick Start
-
-#### Prerequisites
-
-- Node.js 20+
-- Python 3.11–3.13 (3.14+ not supported)
-- Windows 10/11
-- FFmpeg (for audio import transcoding, optional)
-
-#### Development
-
-```bash
-# 1. Clone the repository
-git clone https://github.com/alickjoe/memo-app.git
-cd memo-app
-
-# 2. Install frontend dependencies
-npm install
-
-# 3. One-click launch (auto-creates venv + installs deps + starts backend + frontend)
-.\dev.ps1
-
-# Or start separately:
-.venv\Scripts\python backend/main.py    # Start backend
-npm run dev                              # Start frontend + Electron (new terminal)
-
-# dev.ps1 also supports standalone modes:
-.\dev.ps1 -BackendOnly                   # Backend only
-.\dev.ps1 -FrontendOnly                  # Frontend only
-```
-
-#### API Key Configuration
-
-Configure in the in-app **Settings** page (recommended), or via environment variables:
-
-| Config | Environment Variable | Description |
-|--------|---------|------|
-| STT API Key | `MEMO_API_KEY` | Speech-to-text API key |
-| STT Base URL | `MEMO_STT_API_BASE_URL` | Default `https://api.openai.com/v1` |
-| LLM API Key | `MEMO_API_KEY` | Minutes generation API key (independently configurable) |
-| LLM Base URL | `MEMO_API_BASE_URL` | Default `https://api.openai.com/v1` |
-
-STT and LLM support independent API Key / Base URL / Model configuration, compatible with any OpenAI-compatible service (OpenRouter, DeepSeek, Qwen, etc.).
-
-#### Packaging
-
-```bash
-# Full build (Python backend + frontend + Electron installer)
-.\build\build-electron.ps1
-
-# Build Python backend only (PyInstaller → backend.exe)
-.\build\build-python.ps1
-
-# Or use npm script
-npm run electron:build    # tsc + vite build + electron-builder
-```
-
-Installer output is in the `release/` directory. Installation path: `%LOCALAPPDATA%\MemoApp`, no admin privileges required.
-
-#### Release
-
-Push a semantic version tag to trigger GitHub Actions auto-build and publish a Release:
-
-```bash
-git tag v1.2.1
-git push origin main --tags
-```
-
-### Project Structure
-
-```
-memo-app/
-├── electron/                  # Electron main process
-│   ├── main.ts                 # App entry, window management, IPC registration
-│   ├── preload.ts              # Preload script (contextIsolation security boundary)
-│   ├── tray.ts                 # System tray (menu + recording status icon)
-│   ├── ipc-handlers.ts         # IPC message handlers (file selection, backend management)
-│   └── python-bridge.ts        # Python process lifecycle management
-├── src/                        # React frontend
-│   ├── App.tsx                 # Route config (HashRouter, 4 pages)
-│   ├── pages/                  # Page components
-│   │   ├── Dashboard.tsx       # Home (meeting list + recording entry + drag-drop import)
-│   │   ├── Recording.tsx       # Recording (real-time transcript + device panel + waveform)
-│   │   ├── MeetingDetail.tsx   # Meeting detail (minutes + transcript + re-transcribe)
-│   │   └── Settings.tsx        # Settings (API config + devices + VAD + recording defaults)
-│   ├── components/             # UI components
-│   │   ├── AudioSourcePanel.tsx
-│   │   ├── MeetingCard.tsx
-│   │   ├── MinutesPanel.tsx
-│   │   ├── StartRecordingDialog.tsx
-│   │   ├── TranscriptStream.tsx
-│   │   └── WaveformVisualizer.tsx
-│   ├── stores/                 # Zustand state management
-│   │   ├── meetings.ts
-│   │   ├── recording.ts
-│   │   └── settings.ts
-│   ├── services/               # API call wrappers
-│   │   ├── api.ts              # REST API wrapper
-│   │   └── websocket.ts        # WebSocket connection management
-│   ├── i18n/                   # Internationalization
-│   │   └── config.ts           # Chinese/English translation resources
-│   └── types/
-│       └── electron.d.ts       # Electron API type declarations
-├── backend/                    # Python backend
-│   ├── main.py                 # FastAPI entry + all routes + audio pipeline
-│   ├── audio/
-│   │   ├── capture.py          # WASAPI dual-channel capture + device switching
-│   │   ├── mixer.py            # Audio mixing
-│   │   └── vad.py              # Silero VAD + energy VAD fallback
-│   ├── stt/
-│   │   └── engine.py           # Cloud STT + output validation + file-level transcription
-│   ├── diarization/
-│   │   └── speaker.py          # Speaker diarization (energy + zero-crossing rate clustering)
-│   ├── llm/
-│   │   ├── summarizer.py       # LLM minutes generation + long text chunking + title generation
-│   │   └── prompts.py          # System/User prompt templates
-│   ├── storage/
-│   │   ├── db.py               # SQLite connection management + schema initialization
-│   │   └── models.py           # Data models
-│   ├── tests/                  # Backend tests (pytest + asyncio)
-│   └── requirements.txt
-├── build/                      # Build scripts
-│   ├── build-electron.ps1      # Full build (Node + Python + Electron)
-│   ├── build-python.ps1        # PyInstaller backend packaging
-│   ├── install-torch.ps1       # PyTorch install script (bundled with installer)
-│   ├── generate-icons.py       # Icon generation
-│   └── installer.nsh           # NSIS installer wizard custom script
-├── assets/                     # App icon + tray icons + NSIS scripts
-├── .github/workflows/          # CI/CD
-│   ├── lint.yml                 # Lint workflow (frontend ESLint/TS/Vitest + backend Ruff/pytest)
-│   └── build.yml                # Build & Release workflow (build + installer + GitHub Release)
-├── dev.ps1                     # One-click dev launch script
-├── electron-builder.yml        # electron-builder packaging config
-├── ruff.toml                   # Python lint config
-└── package.json
-```
-
-### Data Storage
-
-| Type | Path | Description |
-|------|------|------|
-| Database | `~/.memo/memo.db` | SQLite, WAL mode |
-| Recordings | `~/.memo/recordings/{meeting_id}.wav` | 16kHz mono 16-bit |
-| Backend log | `~/.memo/logs/backend.log` | Overwritten on each start |
-| Frontend log | `~/.memo/logs/frontend.log` | Overwritten on each start |
-
-Custom data directory via the `DATA_DIR` environment variable.
-
-### CI/CD
-
-Two GitHub Actions workflows:
-
-| Workflow | Trigger | Content |
-|----------|---------|------|
-| **Lint** | push/PR to main | Frontend: ESLint + tsc + Vitest; Backend: Ruff + pytest |
-| **Build & Release** | push to main / tag `v*.*.*` / PR to main | PyInstaller backend packaging + Vite frontend build + electron-builder NSIS installer + GitHub Release |
-
-CI checks and local equivalent commands:
-
-| CI Check | Local Equivalent |
-|---------|-------------|
-| `frontend-lint` | `npm run lint && npm run typecheck && npm run test` |
-| `backend-lint` | `cd backend; ruff check backend/ && pytest` |
-| `build` | `npm run build && npx electron-builder` |
-
-### Development Commands
-
-```bash
-# Development
-.\dev.ps1                       # One-click launch: venv + backend + Electron (recommended)
-npm run dev                     # Frontend + Electron only (assumes backend is running)
-
-# Lint / Type checking (must run after code changes)
-npm run precommit               # eslint + tsc --noEmit
-npm run lint                    # eslint only
-npm run typecheck               # tsc --noEmit only
-npm run test                    # Vitest frontend tests
-
-# Python
-cd backend; pytest              # Backend tests (asyncio_mode=auto)
-ruff check backend/             # Python lint
-
-# Build
-npm run build                   # tsc + vite build
-npm run electron:build          # Build + electron-builder packaging
-```
-
-### License
+## 许可证
 
 MIT

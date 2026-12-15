@@ -35,29 +35,18 @@ export default function Settings() {
   })
   const [saved, setSaved] = useState(false)
   const [audioDevices, setAudioDevices] = useState<{ id: string; name: string; is_loopback: boolean }[]>([])
-  const [torchStatus, setTorchStatus] = useState<{
-    available: boolean
-    version: string | null
-    backend_mode: string
+  const [engineStatus, setEngineStatus] = useState<{
     vad_engine: string
     vad_error: string | null
     diarization_available?: boolean | null
     diarization_error?: string | null
     diarization_enabled?: boolean
   } | null>(null)
-  const [torchInstalling, setTorchInstalling] = useState(false)
-  const [torchMessage, setTorchMessage] = useState('')
-  const [torchRestarting, setTorchRestarting] = useState(false)
-  const [resemblyzerInstalling, setResemblyzerInstalling] = useState(false)
-  const [resemblyzerMessage, setResemblyzerMessage] = useState<{ ok: boolean; text: string } | null>(null)
-  const [pythonInfo, setPythonInfo] = useState<{ source: 'managed' | 'system' | 'none'; path: string | null } | null>(null)
-  const [uninstallingPython, setUninstallingPython] = useState(false)
 
   useEffect(() => {
     loadSettings()
     loadAudioDevices()
-    loadTorchStatus()
-    loadPythonInfo()
+    loadEngineStatus()
   }, [])
 
   const loadSettings = async () => {
@@ -91,117 +80,16 @@ export default function Settings() {
     }
   }
 
-  const loadTorchStatus = async () => {
+  const loadEngineStatus = async () => {
     try {
       const backendUrl = await window.electronAPI?.getBackendUrl()
-      const res = await fetch(`${backendUrl}/api/system/torch-status`)
+      const res = await fetch(`${backendUrl}/api/system/engine-status`)
       if (res.ok) {
         const data = await res.json()
-        setTorchStatus(data)
+        setEngineStatus(data)
       }
     } catch (err) {
-      console.error('Failed to load torch status:', err)
-    }
-  }
-
-  const handleInstallResemblyzer = async () => {
-    setResemblyzerInstalling(true)
-    setResemblyzerMessage(null)
-    try {
-      const backendUrl = await window.electronAPI?.getBackendUrl()
-      const res = await fetch(`${backendUrl}/api/system/install-resemblyzer`, { method: 'POST' })
-      const data = await res.json()
-      if (data.success) {
-        setResemblyzerMessage({ ok: true, text: t('settings.speakerIdInstallSuccess') })
-        // 引擎已加载，刷新状态变绿
-        await loadTorchStatus()
-      } else {
-        setResemblyzerMessage({ ok: false, text: `${t('settings.speakerIdInstallFailed')}: ${data.error || ''}`.slice(0, 200) })
-      }
-    } catch (err) {
-      setResemblyzerMessage({ ok: false, text: String(err) })
-    } finally {
-      setResemblyzerInstalling(false)
-    }
-  }
-
-  const loadPythonInfo = async () => {
-    try {
-      const info = await window.electronAPI?.getPythonInfo()
-      if (info) setPythonInfo(info)
-    } catch {
-      // ignore
-    }
-  }
-
-  const handleUninstallManagedPython = async () => {
-    setUninstallingPython(true)
-    setTorchMessage('')
-    try {
-      const result = await window.electronAPI?.uninstallManagedPython()
-      if (result) {
-        setTorchMessage(result.success ? t('settings.vadUninstallSuccess') : `${t('settings.vadUninstallFailed')}: ${result.message}`)
-        if (result.success) {
-          setPythonInfo({ source: 'none', path: null })
-        }
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : ''
-      setTorchMessage(`${t('settings.vadUninstallFailed')}: ${msg}`)
-    } finally {
-      setUninstallingPython(false)
-    }
-  }
-
-  const handleInstallTorch = async () => {
-    setTorchInstalling(true)
-    setTorchMessage('')
-    try {
-      const result = await window.electronAPI?.installTorch()
-      if (result) {
-        if (result.success) {
-          setTorchMessage(t('settings.vadInstallSuccess'))
-        } else {
-          const isNoPython = result.message.includes('Python not found')
-          setTorchMessage(isNoPython ? t('settings.vadNoPython') : `${t('settings.vadInstallFailed')}: ${result.message}`)
-        }
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : ''
-      setTorchMessage(`${t('settings.vadInstallFailed')}: ${msg}`)
-    } finally {
-      setTorchInstalling(false)
-    }
-  }
-
-  const handleRestartBackend = async () => {
-    setTorchRestarting(true)
-    setTorchMessage('')
-    try {
-      await window.electronAPI?.restartBackend()
-      // 后端已重启，但 VAD 引擎可能还未初始化完成，延迟并重试加载
-      await new Promise((r) => setTimeout(r, 2000))
-      let loaded = false
-      for (let i = 0; i < 5; i++) {
-        try {
-          await loadTorchStatus()
-          loaded = true
-          break
-        } catch {
-          await new Promise((r) => setTimeout(r, 1500))
-        }
-      }
-      if (loaded) {
-        setTorchMessage(t('settings.vadRestartDone'))
-      } else {
-        setTorchMessage(t('settings.vadRestartFailed'))
-      }
-    } catch (err: unknown) {
-      console.error('Failed to restart backend:', err)
-      const msg = err instanceof Error ? err.message : ''
-      setTorchMessage(`${t('settings.vadRestartFailed')}: ${msg}`)
-    } finally {
-      setTorchRestarting(false)
+      console.error('Failed to load engine status:', err)
     }
   }
 
@@ -471,41 +359,25 @@ export default function Settings() {
             <div className="flex items-center gap-3">
               <span
                 className={`w-2.5 h-2.5 rounded-full ${
-                  torchStatus
-                    ? torchStatus.diarization_available === true
+                  engineStatus
+                    ? engineStatus.diarization_available === true
                       ? 'bg-green-500'
-                      : torchStatus.diarization_available === false
+                      : engineStatus.diarization_available === false
                         ? 'bg-yellow-500'
                         : 'bg-gray-300'
                     : 'bg-gray-300'
                 }`}
               />
               <span className="text-sm text-gray-700">
-                {!torchStatus
+                {!engineStatus
                   ? t('settings.speakerIdStatusChecking')
-                  : torchStatus.diarization_available === true
+                  : engineStatus.diarization_available === true
                     ? t('settings.speakerIdStatusAvailable')
-                    : torchStatus.diarization_available === false
-                      ? `${t('settings.speakerIdStatusUnavailable')}${torchStatus.diarization_error ? ` (${torchStatus.diarization_error})` : ''}`
+                    : engineStatus.diarization_available === false
+                      ? `${t('settings.speakerIdStatusUnavailable')}${engineStatus.diarization_error ? ` (${engineStatus.diarization_error})` : ''}`
                       : t('settings.speakerIdStatusChecking')}
               </span>
             </div>
-            {torchStatus && torchStatus.diarization_available === false && torchStatus.available && (
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={handleInstallResemblyzer}
-                  disabled={resemblyzerInstalling}
-                  className="px-3 py-1.5 text-sm bg-primary-500 text-white rounded-md hover:bg-primary-600 disabled:opacity-50"
-                >
-                  {resemblyzerInstalling ? t('settings.speakerIdInstalling') : t('settings.speakerIdInstall')}
-                </button>
-                {resemblyzerMessage && (
-                  <span className={`text-xs ${resemblyzerMessage.ok ? 'text-green-600' : 'text-red-500'}`}>
-                    {resemblyzerMessage.text}
-                  </span>
-                )}
-              </div>
-            )}
             <label className="flex items-center gap-2 text-sm text-gray-700">
               <input
                 type="checkbox"
@@ -568,72 +440,19 @@ export default function Settings() {
           <p className="text-xs text-gray-400 mb-4">
             {t('settings.vadEngineDescription')}
           </p>
-          {torchStatus ? (
+          {engineStatus ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
-                <span className={`w-2.5 h-2.5 rounded-full ${torchStatus.vad_engine === 'silero' ? 'bg-green-500' : 'bg-yellow-500'}`} />
+                <span className={`w-2.5 h-2.5 rounded-full ${engineStatus.vad_engine === 'silero' ? 'bg-green-500' : 'bg-yellow-500'}`} />
                 <span className="text-sm text-gray-700">
-                  {torchStatus.vad_engine === 'silero' ? t('settings.vadSilero') : t('settings.vadEnergy')}
+                  {engineStatus.vad_engine === 'silero' ? t('settings.vadSilero') : t('settings.vadEnergy')}
                 </span>
-                {torchStatus.available && (
-                  <span className="text-xs text-gray-400">PyTorch {torchStatus.version}</span>
-                )}
               </div>
-              {pythonInfo && (
-                <div className="text-xs text-gray-500">
-                  {pythonInfo.source === 'managed' && t('settings.vadPythonManaged')}
-                  {pythonInfo.source === 'system' && `${t('settings.vadPythonSystem')}: ${pythonInfo.path}`}
-                  {pythonInfo.source === 'none' && t('settings.vadPythonNone')}
-                </div>
-              )}
-              {torchStatus.available && torchStatus.vad_engine === 'energy' && torchStatus.vad_error && (
+              {engineStatus.vad_engine === 'energy' && engineStatus.vad_error && (
                 <div className="text-xs px-3 py-2 bg-yellow-50 text-yellow-700 rounded">
-                  {t('settings.vadDegradedReason')}: {torchStatus.vad_error}
+                  {t('settings.vadDegradedReason')}: {engineStatus.vad_error}
                 </div>
               )}
-              {torchMessage && (
-                <div className={`text-xs px-3 py-2 rounded ${torchMessage.includes(t('settings.vadInstallSuccess')) || torchMessage.includes(t('settings.vadUninstallSuccess')) ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
-                  {torchMessage}
-                </div>
-              )}
-              <div className="flex gap-2 flex-wrap">
-                {torchStatus.vad_engine === 'energy' && (
-                  <button
-                    onClick={handleInstallTorch}
-                    disabled={torchInstalling || torchRestarting}
-                    className="px-4 py-2 bg-primary-600 text-white rounded-md hover:bg-primary-700 disabled:opacity-50 text-sm"
-                  >
-                    {torchInstalling ? t('settings.vadInstalling') : t('settings.vadInstallTorch')}
-                  </button>
-                )}
-                {(torchMessage && torchMessage.includes(t('settings.vadInstallSuccess'))) || torchRestarting ? (
-                  <button
-                    onClick={handleRestartBackend}
-                    disabled={torchRestarting}
-                    className="px-4 py-2 border border-primary-200 text-primary-600 rounded-md hover:bg-primary-50 disabled:opacity-50 text-sm"
-                  >
-                    {torchRestarting ? t('settings.vadRestarting') : t('settings.vadRestart')}
-                  </button>
-                ) : null}
-                {pythonInfo?.source === 'managed' && (
-                  <>
-                    <button
-                      onClick={handleInstallTorch}
-                      disabled={torchInstalling || torchRestarting || uninstallingPython}
-                      className="px-4 py-2 border border-primary-200 text-primary-600 rounded-md hover:bg-primary-50 disabled:opacity-50 text-sm"
-                    >
-                      {t('settings.vadReinstall')}
-                    </button>
-                    <button
-                      onClick={handleUninstallManagedPython}
-                      disabled={uninstallingPython}
-                      className="px-4 py-2 border border-red-200 text-red-600 rounded-md hover:bg-red-50 disabled:opacity-50 text-sm"
-                    >
-                      {uninstallingPython ? t('settings.vadUninstalling') : t('settings.vadUninstall')}
-                    </button>
-                  </>
-                )}
-              </div>
             </div>
           ) : (
             <div className="text-xs text-gray-400">{t('common.loading')}...</div>

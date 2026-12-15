@@ -1,5 +1,9 @@
 # Spec：纪要 JSON 解析健壮化（v1.3.4）
 
+[中文](./spec-minutes-json-robustness.md) | [English](./spec-minutes-json-robustness.en.md)
+
+> **实现说明（v2 Rust 后端）**：本文档写于 Python 后端时期。后端已迁移到 Rust，功能与接口保持不变，文中提到的 Python 文件对应关系见 [Rust 后端迁移说明](./rust-backend.md)：`backend/llm/summarizer.py`（`_call_llm`、`_parse_response`、`_salvage_truncated_json`、`summarize()` 等逻辑）→ `backend/src/llm/summarizer.rs`；`backend/llm/prompts.py` → `backend/src/llm/prompts.rs`；`backend/main.py` 的 `generate_minutes` → `backend/src/pipeline.rs`；`backend/tests/test_minutes_parse.py`（pytest）→ 模块内 Rust 单元测试。文中的「pytest / ruff」回归现对应 `cargo test` / `cargo clippy` / `cargo fmt`。
+
 状态：已确认（2026-10-13，用户选定"完整方案"+ 发 v1.3.4）
 
 ## 现象

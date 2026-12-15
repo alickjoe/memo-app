@@ -3,7 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { createTray, destroyTray } from './tray'
-import { startPythonBackend, stopPythonBackend, getBackendUrl, getBackendMode, installTorch, restartBackend, getPythonInfo, uninstallManagedPython } from './python-bridge'
+import { startBackend, stopBackend, getBackendUrl } from './backend-bridge'
 
 // ── Frontend log to file ──────────────────────────────────────────
 // Write console output to ~/.memo/logs/frontend.log, overwrite on each start
@@ -101,28 +101,6 @@ function registerIpcHandlers(): void {
     mainWindow?.show()
     mainWindow?.focus()
   })
-
-  ipcMain.handle('get-backend-mode', () => {
-    return getBackendMode()
-  })
-
-  ipcMain.handle('install-torch', () => {
-    return installTorch()
-  })
-
-  ipcMain.handle('restart-backend', async () => {
-    const url = await restartBackend()
-    return url
-  })
-
-  ipcMain.handle('get-python-info', () => {
-    return getPythonInfo()
-  })
-
-  ipcMain.handle('uninstall-managed-python', () => {
-    return uninstallManagedPython()
-  })
-
 }
 
 // 应用启动
@@ -132,11 +110,11 @@ app.whenReady().then(async () => {
 
   registerIpcHandlers()
 
-  // 启动 Python 后端
+  // 启动 Rust 后端
   try {
-    await startPythonBackend()
+    await startBackend()
   } catch (err) {
-    console.error('Failed to start Python backend:', err)
+    console.error('Failed to start backend:', err)
   }
 
   // 创建主窗口
@@ -170,5 +148,5 @@ app.on('window-all-closed', () => {
 app.on('before-quit', async () => {
   isQuitting = true
   destroyTray()
-  await stopPythonBackend()
+  await stopBackend()
 })

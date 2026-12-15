@@ -13,9 +13,9 @@ npm ci
 Write-Host "Building frontend..."
 npm run build
 
-# Build Python backend first
-Write-Host "Building Python backend..."
-.\build\build-python.ps1
+# Build Rust backend first
+Write-Host "Building Rust backend..."
+.\build\build-backend.ps1
 
 # Package with electron-builder
 Write-Host "Running electron-builder..."

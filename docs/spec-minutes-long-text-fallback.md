@@ -1,5 +1,9 @@
 # Spec：长会议纪要生成分段失败修复（v1.3.5）
 
+[中文](./spec-minutes-long-text-fallback.md) | [English](./spec-minutes-long-text-fallback.en.md)
+
+> **实现说明（v2 Rust 后端）**：本文档写于 Python 后端时期。后端已迁移到 Rust，功能与接口保持不变，文中提到的 Python 文件对应关系见 [Rust 后端迁移说明](./rust-backend.md)：`backend/llm/summarizer.py`（分段摘要、行边界切分、截断单次兜底、分段重试等逻辑）→ `backend/src/llm/summarizer.rs`；`backend/llm/prompts.py` → `backend/src/llm/prompts.rs`；`backend/main.py` 的 `generate_minutes()` → `backend/src/pipeline.rs`；`backend/tests/test_minutes_long_text.py`（pytest）→ 模块内的 Rust 单元测试。文中的「pytest / ruff」回归现对应 `cargo test` / `cargo clippy` / `cargo fmt`。
+
 状态：已确认（2026-11-03，用户选定"完整方案"+ 发 v1.3.5）
 
 ## 现象

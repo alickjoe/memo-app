@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { mockFetchRoutes } from '../../tests/helpers'
 
@@ -16,20 +16,22 @@ const devices = [
   { id: 'mic-1', name: 'Microphone Array', is_loopback: false },
 ]
 
-const energyTorchStatus = {
-  available: false,
-  version: null,
-  backend_mode: 'source',
+const energyEngineStatus = {
+  backend: 'rust',
   vad_engine: 'energy',
   vad_error: null,
+  diarization_available: null,
+  diarization_error: null,
+  diarization_enabled: true,
 }
 
-const sileroTorchStatus = {
-  available: true,
-  version: '2.3.0',
-  backend_mode: 'source',
+const sileroEngineStatus = {
+  backend: 'rust',
   vad_engine: 'silero',
   vad_error: null,
+  diarization_available: true,
+  diarization_error: null,
+  diarization_enabled: true,
 }
 
 function renderSettings() {
@@ -51,16 +53,12 @@ function findSection(text: string): HTMLElement {
 describe('Settings Page', () => {
   beforeEach(() => {
     changeLanguageMock.mockClear()
-    vi.mocked(window.electronAPI!.installTorch).mockResolvedValue({ success: true, message: '' })
-    vi.mocked(window.electronAPI!.restartBackend).mockResolvedValue('ok')
-    vi.mocked(window.electronAPI!.getPythonInfo).mockResolvedValue({ source: 'none', path: null })
-    vi.mocked(window.electronAPI!.uninstallManagedPython).mockResolvedValue({ success: true, message: '' })
     mockFetchRoutes((url) => {
       if (url.endsWith('/api/settings')) {
         return { ui_language: 'en', stt_api_key: 'sk-123', stt_model: 'whisper-large-v3' }
       }
       if (url.endsWith('/api/audio/devices')) return { devices }
-      if (url.endsWith('/api/system/torch-status')) return energyTorchStatus
+      if (url.endsWith('/api/system/engine-status')) return energyEngineStatus
       return {}
     })
   })
@@ -94,7 +92,7 @@ describe('Settings Page', () => {
     mockFetchRoutes((url) => {
       if (url.endsWith('/api/settings')) return { ui_language: 'zh' }
       if (url.endsWith('/api/audio/devices')) return { devices }
-      if (url.endsWith('/api/system/torch-status')) return energyTorchStatus
+      if (url.endsWith('/api/system/engine-status')) return energyEngineStatus
       return {}
     })
 
@@ -123,63 +121,52 @@ describe('Settings Page', () => {
     expect(await inputSelect.findByRole('option', { name: 'Microphone Array' })).toBeInTheDocument()
   })
 
-  it('shows install button for energy VAD and installs PyTorch', async () => {
+  it('shows energy VAD with degraded reason when the Silero model failed to load', async () => {
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/settings')) return { ui_language: 'en' }
+      if (url.endsWith('/api/audio/devices')) return { devices }
+      if (url.endsWith('/api/system/engine-status')) {
+        return { ...energyEngineStatus, vad_error: 'model file not found' }
+      }
+      return {}
+    })
+
     renderSettings()
 
     expect(await screen.findByText('settings.vadEnergy')).toBeInTheDocument()
     expect(screen.queryByText('settings.vadSilero')).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByText('settings.vadInstallTorch'))
-
-    expect(await screen.findByText('settings.vadInstallSuccess')).toBeInTheDocument()
-    expect(vi.mocked(window.electronAPI!.installTorch)).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(/model file not found/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /install/i })).not.toBeInTheDocument()
   })
 
-  it('shows no-python hint when install fails due to missing Python', async () => {
-    vi.mocked(window.electronAPI!.installTorch).mockResolvedValue({
-      success: false,
-      message: 'Python not found. Please install Python 3.11+',
-    })
-
-    renderSettings()
-    await screen.findByText('settings.vadInstallTorch')
-
-    fireEvent.click(screen.getByText('settings.vadInstallTorch'))
-
-    expect(await screen.findByText('settings.vadNoPython')).toBeInTheDocument()
-  })
-
-  it('hides install button when Silero VAD is active', async () => {
+  it('shows Silero VAD and available voiceprint engine (bundled models)', async () => {
     mockFetchRoutes((url) => {
       if (url.endsWith('/api/settings')) return { ui_language: 'en' }
       if (url.endsWith('/api/audio/devices')) return { devices }
-      if (url.endsWith('/api/system/torch-status')) return sileroTorchStatus
+      if (url.endsWith('/api/system/engine-status')) return sileroEngineStatus
       return {}
     })
 
     renderSettings()
 
     expect(await screen.findByText('settings.vadSilero')).toBeInTheDocument()
-    expect(screen.getByText(/PyTorch 2\.3\.0/)).toBeInTheDocument()
-    expect(screen.queryByText('settings.vadInstallTorch')).not.toBeInTheDocument()
+    expect(screen.getByText('settings.speakerIdStatusAvailable')).toBeInTheDocument()
   })
 
-  it('shows managed python actions and uninstalls managed python', async () => {
-    vi.mocked(window.electronAPI!.getPythonInfo).mockResolvedValue({ source: 'managed', path: null })
+  it('shows voiceprint engine error when unavailable', async () => {
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/settings')) return { ui_language: 'en' }
+      if (url.endsWith('/api/audio/devices')) return { devices }
+      if (url.endsWith('/api/system/engine-status')) {
+        return { ...sileroEngineStatus, diarization_available: false, diarization_error: 'onnx load failed' }
+      }
+      return {}
+    })
 
     renderSettings()
 
-    expect(await screen.findByText('settings.vadPythonManaged')).toBeInTheDocument()
-    expect(screen.getByText('settings.vadReinstall')).toBeInTheDocument()
-
-    fireEvent.click(screen.getByText('settings.vadUninstall'))
-
-    expect(await screen.findByText('settings.vadUninstallSuccess')).toBeInTheDocument()
-    expect(vi.mocked(window.electronAPI!.uninstallManagedPython)).toHaveBeenCalledTimes(1)
-    // 卸载后回到未检测状态
-    expect(screen.getByText('settings.vadPythonNone')).toBeInTheDocument()
+    expect(await screen.findByText('settings.speakerIdStatusUnavailable (onnx load failed)')).toBeInTheDocument()
   })
-
   it('saves settings with PUT and shows saved indicator', async () => {
     renderSettings()
 
@@ -214,39 +201,5 @@ describe('Settings Page', () => {
     expect(changeLanguageMock).toHaveBeenCalledWith('zh')
     expect(uiLangSelect.value).toBe('zh')
     expect(llmOutputSelect.value).toBe('zh')
-  })
-
-  it('restarts backend after successful torch install', async () => {
-    vi.useFakeTimers()
-    let torchStatusBody: typeof energyTorchStatus | typeof sileroTorchStatus = energyTorchStatus
-
-    mockFetchRoutes((url) => {
-      if (url.endsWith('/api/settings')) return { ui_language: 'en' }
-      if (url.endsWith('/api/audio/devices')) return { devices }
-      if (url.endsWith('/api/system/torch-status')) return torchStatusBody
-      return {}
-    })
-
-    renderSettings()
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
-
-    // 安装成功 → 出现重启按钮
-    fireEvent.click(screen.getByText('settings.vadInstallTorch'))
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
-    expect(screen.getByText('settings.vadInstallSuccess')).toBeInTheDocument()
-
-    // 重启后端：2s 延迟后重新加载 torch 状态
-    torchStatusBody = sileroTorchStatus
-    fireEvent.click(screen.getByText('settings.vadRestart'))
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000)
-    })
-
-    expect(vi.mocked(window.electronAPI!.restartBackend)).toHaveBeenCalledTimes(1)
-    expect(screen.getByText('settings.vadRestartDone')).toBeInTheDocument()
   })
 })
