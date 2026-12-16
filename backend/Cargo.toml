@@ -1,6 +1,6 @@
 [package]
 name = "memo-backend"
-version = "1.3.6"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Memo meeting-minutes backend: audio capture, VAD, STT, diarization, LLM minutes"
