@@ -7,8 +7,9 @@ Captures system audio and microphone input, transcribes in real time, and genera
 ## Features
 
 - **Dual-channel capture**: records system playback (WASAPI loopback) and the microphone at the same time and mixes them; if one device cannot be opened it automatically falls back to another available device
-- **Multi-strategy segmentation**: VAD / Hybrid (VAD + max duration) / Fixed duration, configurable before recording; automatically degrades to Fixed when VAD is unavailable
-- **Real-time transcription**: cloud STT via any OpenAI-compatible API, Chinese / English / auto-detect
+- **Multi-strategy segmentation**: VAD / Hybrid (VAD + max duration) / Fixed duration, configurable before recording; automatically degrades to Fixed when VAD is unavailable; pauses inside a segment are kept, segments under 3 s wait for a 2 s pause, and short fragments are merged into the next segment instead of being dropped
+- **Automatic post-recording refinement**: after recording stops, the full recording is re-transcribed offline; the result becomes the default version and the minutes are generated from it (the live transcript is kept as v1; falls back to it if refinement fails)
+- **Real-time transcription**: cloud STT via any OpenAI-compatible API, Chinese / English / auto-detect; the previous segment's text is passed as the prompt for context
 - **Three-layer ASR validation**: drops punctuation-only output, garbage (< 30 % meaningful characters) and hallucinations (> 35 chars/s)
 - **Voiceprint speaker identification**: GE2E d-vector embeddings + online incremental clustering (dual threshold); after recording, a global agglomerative clustering (AHC) pass corrects the labels
 - **AI meeting minutes**: structured minutes (summary / key points / action items / next steps) via an OpenAI-compatible LLM API, plus an auto-generated meeting title

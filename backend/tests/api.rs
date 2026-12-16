@@ -117,6 +117,7 @@ impl Vad for ScriptedVad {
 #[derive(Default)]
 struct FakeStt {
     calls: Mutex<Vec<usize>>,
+    prompts: Mutex<Vec<Option<String>>>,
     reloads: AtomicUsize,
     file_segments: Vec<FileSegment>,
 }
@@ -129,6 +130,10 @@ impl Transcriber for FakeStt {
     async fn transcribe_with_validation(&self, audio: &[u8]) -> Option<String> {
         self.calls.lock().unwrap().push(audio.len());
         Some("测试转写文本".into())
+    }
+    async fn transcribe_with_prompt(&self, audio: &[u8], prompt: Option<&str>) -> Option<String> {
+        self.prompts.lock().unwrap().push(prompt.map(str::to_string));
+        self.transcribe_with_validation(audio).await
     }
     async fn transcribe_file(&self, _path: &Path) -> Result<Vec<FileSegment>> {
         Ok(self.file_segments.clone())
@@ -144,12 +149,14 @@ impl Transcriber for FakeStt {
 struct FakeSummarizer {
     fail: Option<String>,
     title: Option<String>,
+    seen: Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl Summarize for FakeSummarizer {
     async fn reload_config(&self) {}
-    async fn summarize(&self, _t: &str) -> Result<Minutes> {
+    async fn summarize(&self, t: &str) -> Result<Minutes> {
+        self.seen.lock().unwrap().push(t.to_string());
         if let Some(msg) = &self.fail {
             anyhow::bail!("{msg}");
         }
@@ -199,27 +206,42 @@ struct Harness {
     state: Shared,
     capture: Arc<FakeCapture>,
     stt: Arc<FakeStt>,
+    summarizer: Arc<FakeSummarizer>,
+}
+
+/// Point `DATA_DIR` at a per-process temp dir so pipeline lookups of `recordings/{id}.wav` never touch `~/.memo`.
+fn test_data_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("recordings")).unwrap();
+        std::env::set_var("DATA_DIR", dir.path());
+        dir
+    })
+    .path()
 }
 
 fn harness_with(vad: ScriptedVad, summarizer: FakeSummarizer, stt: FakeStt) -> Harness {
+    test_data_dir();
     let db = Db::open_in_memory().unwrap();
     let capture = Arc::new(FakeCapture::default());
     let stt = Arc::new(stt);
+    let summarizer = Arc::new(summarizer);
     let state = AppState::new(
         db,
         capture.clone(),
         Box::new(vad),
         stt.clone(),
         Arc::new(SpeakerDiarizer::new(Arc::new(NoEmbedder))),
-        Arc::new(summarizer),
+        summarizer.clone(),
     );
-    Harness { state, capture, stt }
+    Harness { state, capture, stt, summarizer }
 }
 
 fn harness() -> Harness {
     harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: None, title: Some("自动标题".into()) },
+        FakeSummarizer { fail: None, title: Some("自动标题".into()), seen: Default::default() },
         FakeStt::default(),
     )
 }
@@ -385,7 +407,7 @@ async fn settings_roundtrip_and_partial_update() {
 async fn engine_status_reports_degradation() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: true },
-        FakeSummarizer { fail: None, title: None },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
         FakeStt::default(),
     );
     let (_, body) = call(&h.state, "GET", "/api/system/engine-status", None).await;
@@ -416,15 +438,15 @@ async fn max_duration_triggers_on_continuous_speech() {
 #[tokio::test]
 async fn long_pause_triggers_segmentation() {
     let mut states: VecDeque<VadState> = VecDeque::new();
-    states.extend(std::iter::repeat_n(VadState::Speech, 20));
+    states.extend(std::iter::repeat_n(VadState::Speech, 35));
     states.extend(std::iter::repeat_n(VadState::Silence, 10));
     states.extend(std::iter::repeat_n(VadState::Speech, 10));
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: None },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
         FakeStt::default(),
     );
-    feed(&h, 40);
+    feed(&h, 55);
     run_pipeline(
         &h,
         "a2",
@@ -437,7 +459,73 @@ async fn long_pause_triggers_segmentation() {
     )
     .await;
     let calls = h.stt.calls.lock().unwrap().clone();
-    assert_eq!(calls[0], 20 * 3200, "pause should cut after the 2 s of speech");
+    assert_eq!(calls[0], 35 * 3200, "pause should cut after the 3.5 s of speech, trailing silence trimmed");
+}
+
+#[tokio::test]
+async fn segment_under_min_length_waits_for_long_pause() {
+    let mut states: VecDeque<VadState> = VecDeque::new();
+    states.extend(std::iter::repeat_n(VadState::Speech, 15)); // 1.5 s < 3 s minimum
+    states.extend(std::iter::repeat_n(VadState::Silence, 10)); // 1 s pause: not enough for a short segment
+    states.extend(std::iter::repeat_n(VadState::Speech, 10)); // still only 2.5 s of speech
+    states.extend(std::iter::repeat_n(VadState::Silence, 20)); // 2 s pause ends it
+    states.extend(std::iter::repeat_n(VadState::Speech, 40));
+    let h = harness_with(
+        ScriptedVad { states, degraded: false },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeStt::default(),
+    );
+    feed(&h, 95);
+    run_pipeline(
+        &h,
+        "a6",
+        RecordingConfig { segmentation_strategy: "vad".into(), vad_silence_frames: 3, ..Default::default() },
+    )
+    .await;
+    let calls = h.stt.calls.lock().unwrap().clone();
+    // the inner 1 s pause is kept inside the first segment
+    assert_eq!(calls[0], 35 * 3200);
+    // the second segment gets the 0.25 s context tail and the previous text as prompt
+    assert_eq!(calls[1], 40 * 3200 + 8000);
+    let prompts = h.stt.prompts.lock().unwrap().clone();
+    assert_eq!(prompts, vec![None, Some("测试转写文本".into())]);
+    let segs = h
+        .state
+        .db
+        .query_rows(
+            "SELECT start_time, end_time FROM transcript_segments WHERE meeting_id='a6' ORDER BY start_time",
+            [],
+        )
+        .unwrap();
+    assert!((segs[0][0].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert!((segs[0][1].as_f64().unwrap() - 3.5).abs() < 1e-6, "end excludes the trailing pause");
+}
+
+#[tokio::test]
+async fn short_fragment_is_merged_into_next_segment() {
+    let mut states: VecDeque<VadState> = VecDeque::new();
+    states.extend(std::iter::repeat_n(VadState::Speech, 5)); // 0.5 s < 1 s minimum
+    states.extend(std::iter::repeat_n(VadState::Silence, 25));
+    states.extend(std::iter::repeat_n(VadState::Speech, 30));
+    states.extend(std::iter::repeat_n(VadState::Silence, 10));
+    let h = harness_with(
+        ScriptedVad { states, degraded: false },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeStt::default(),
+    );
+    feed(&h, 70);
+    run_pipeline(
+        &h,
+        "a7",
+        RecordingConfig { segmentation_strategy: "vad".into(), vad_silence_frames: 8, ..Default::default() },
+    )
+    .await;
+    let calls = h.stt.calls.lock().unwrap().clone();
+    // fragment (0.5 s) + next utterance (3 s); the long pause between them is not included
+    assert_eq!(calls, vec![35 * 3200]);
+    let row =
+        h.state.db.query_one("SELECT start_time FROM transcript_segments WHERE meeting_id='a7'", []).unwrap().unwrap();
+    assert!((row[0].as_f64().unwrap() - 0.0).abs() < 1e-6, "merged segment starts at the fragment");
 }
 
 #[tokio::test]
@@ -470,7 +558,7 @@ async fn fixed_strategy_chunks_by_duration() {
 async fn vad_degraded_falls_back_to_fixed() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::from([VadState::Silence]), degraded: true },
-        FakeSummarizer { fail: None, title: None },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
         FakeStt::default(),
     );
     feed(&h, 40);
@@ -485,14 +573,14 @@ async fn vad_degraded_falls_back_to_fixed() {
 }
 
 #[tokio::test]
-async fn short_segment_skipped_then_remaining_buffer_processed() {
+async fn short_segment_kept_and_flushed_with_remaining_buffer() {
     let mut states: VecDeque<VadState> = VecDeque::new();
     states.extend(std::iter::repeat_n(VadState::Speech, 9)); // 0.9 s < 1 s minimum
-    states.extend(std::iter::repeat_n(VadState::Silence, 8));
+    states.extend(std::iter::repeat_n(VadState::Silence, 8)); // shorter than the 2 s pause a short segment needs
     states.extend(std::iter::repeat_n(VadState::Speech, 30)); // remains buffered at stop
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: Some("t".into()) },
+        FakeSummarizer { fail: None, title: Some("t".into()), seen: Default::default() },
         FakeStt::default(),
     );
     feed(&h, 47);
@@ -503,8 +591,8 @@ async fn short_segment_skipped_then_remaining_buffer_processed() {
     )
     .await;
     let calls = h.stt.calls.lock().unwrap().clone();
-    // only the final 3 s buffer (+0.25 s context tail of the skipped segment) is transcribed
-    assert_eq!(calls, vec![30 * 3200 + 8000]);
+    // nothing is dropped: 0.9 s speech + 0.8 s pause + 3 s speech are flushed as one segment
+    assert_eq!(calls, vec![47 * 3200]);
     let row = h
         .state
         .db
@@ -575,7 +663,7 @@ async fn regenerate_without_transcript_returns_404() {
 async fn generate_minutes_failure_persists_error_and_pushes_ws() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: Some("LLM API error 401: bad key".into()), title: None },
+        FakeSummarizer { fail: Some("LLM API error 401: bad key".into()), title: None, seen: Default::default() },
         FakeStt::default(),
     );
     add_meeting(&h.state.db, "g1", "processing");
@@ -635,7 +723,7 @@ async fn retranscribe_stores_new_version_and_pushes_stages() {
     };
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: None, title: None },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
         stt,
     );
     add_meeting(&h.state.db, "rt", "done");
@@ -662,6 +750,99 @@ async fn retranscribe_stores_new_version_and_pushes_stages() {
     let (_, meeting) = call(&h.state, "GET", "/api/meetings/rt", None).await;
     assert_eq!(meeting["transcript_versions"], json!([1, 2]));
     assert_eq!(meeting["meeting"]["status"], "done");
+}
+
+fn write_recording(meeting: &str) -> std::path::PathBuf {
+    let wav = test_data_dir().join("recordings").join(format!("{meeting}.wav"));
+    let mut w = memo_backend::wav::WavWriter::create(&wav, 16000).unwrap();
+    w.write_pcm(&chunk(1.0)).unwrap();
+    w.finalize().unwrap();
+    wav
+}
+
+#[tokio::test]
+async fn live_recording_auto_retranscribes_into_default_version() {
+    let stt = FakeStt {
+        file_segments: vec![FileSegment { start_time: 0.0, end_time: 1.0, text: "精转结果".into() }],
+        ..Default::default()
+    };
+    let h = harness_with(
+        ScriptedVad { states: VecDeque::new(), degraded: false },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        stt,
+    );
+    let wav = write_recording("lr1");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    h.state.ws.register("lr1", tx);
+    feed(&h, 30);
+    run_pipeline(
+        &h,
+        "lr1",
+        RecordingConfig { segmentation_strategy: "fixed".into(), fixed_chunk_duration: 2.0, ..Default::default() },
+    )
+    .await;
+    let (_, meeting) = call(&h.state, "GET", "/api/meetings/lr1", None).await;
+    assert_eq!(meeting["transcript_versions"], json!([1, 2]));
+    assert_eq!(meeting["meeting"]["status"], "done");
+    assert_eq!(meeting["meeting"]["audio_path"], wav.to_string_lossy().as_ref());
+    // minutes are generated once, from the refined version only
+    assert_eq!(h.summarizer.seen.lock().unwrap().clone(), vec!["[Speaker B]: 精转结果".to_string()]);
+    let mut done = None;
+    while let Ok(m) = rx.try_recv() {
+        let v: Value = serde_json::from_str(&m).unwrap();
+        if v["type"] == "retranscribe_done" {
+            done = Some(v);
+        }
+    }
+    assert_eq!(done.unwrap()["version"], 2);
+}
+
+#[tokio::test]
+async fn live_recording_falls_back_to_live_transcript_when_refine_fails() {
+    let h = harness();
+    write_recording("lr2");
+    feed(&h, 30);
+    run_pipeline(
+        &h,
+        "lr2",
+        RecordingConfig { segmentation_strategy: "fixed".into(), fixed_chunk_duration: 2.0, ..Default::default() },
+    )
+    .await;
+    let (_, meeting) = call(&h.state, "GET", "/api/meetings/lr2", None).await;
+    assert_eq!(meeting["transcript_versions"], json!([1]));
+    assert_eq!(meeting["meeting"]["status"], "done");
+    assert!(meeting["meeting"]["error_message"].is_null());
+    let seen = h.summarizer.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("测试转写文本"));
+}
+
+#[tokio::test]
+async fn live_recording_without_text_ends_done() {
+    let h = harness_with(
+        ScriptedVad { states: VecDeque::from([VadState::Silence]), degraded: false },
+        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeStt::default(),
+    );
+    feed(&h, 10);
+    run_pipeline(&h, "lr3", RecordingConfig { segmentation_strategy: "vad".into(), ..Default::default() }).await;
+    let row = h.state.db.query_one("SELECT status FROM meetings WHERE id='lr3'", []).unwrap().unwrap();
+    assert_eq!(row[0], "done");
+}
+
+#[tokio::test]
+async fn regenerate_uses_latest_transcript_version() {
+    let h = harness();
+    add_meeting(&h.state.db, "rv", "done");
+    h.state.db.execute("INSERT INTO transcript_segments (meeting_id, speaker, start_time, end_time, text, version) VALUES ('rv', 'Speaker A', 0, 1, 'live', 1), ('rv', 'Speaker A', 0, 1, 'refined', 2)", []).unwrap();
+    call(&h.state, "POST", "/api/meetings/rv/regenerate", None).await;
+    for _ in 0..50 {
+        if !h.summarizer.seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.summarizer.seen.lock().unwrap().clone(), vec!["[Speaker A]: refined".to_string()]);
 }
 
 #[tokio::test]

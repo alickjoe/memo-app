@@ -467,12 +467,13 @@ impl AudioSource for AudioCapture {
     }
 
     fn stop(&self) {
-        self.inner.active.store(false, Ordering::SeqCst);
+        // Finalize before deactivating: the pipeline re-reads the WAV as soon as `is_active()` turns false
         if let Some(w) = self.inner.wave.lock().unwrap().take() {
             if let Err(e) = w.finalize() {
                 tracing::error!("Failed to finalize recording: {}", e);
             }
         }
+        self.inner.active.store(false, Ordering::SeqCst);
         tracing::info!("Recording stopped");
     }
 

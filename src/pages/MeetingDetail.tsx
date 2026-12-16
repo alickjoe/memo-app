@@ -93,6 +93,7 @@ export default function MeetingDetail() {
           setPendingRetranscribeVersion(null)
           setIsRetranscribing(false)
           setRetranscribeError(false)
+          setRetranscribeStage(null)
           setActiveVersion(data.version)
           manualVersionRef.current = false
           loadMeeting()
@@ -100,6 +101,7 @@ export default function MeetingDetail() {
           if (pollRef.current) clearInterval(pollRef.current)
           if (retranscribePollRef.current) { clearInterval(retranscribePollRef.current); retranscribePollRef.current = null }
         } else if (data.type === 'minutes_ready') {
+          setRetranscribeStage(null)
           loadMeeting()
           ws?.close()
           if (pollRef.current) clearInterval(pollRef.current)
@@ -111,6 +113,7 @@ export default function MeetingDetail() {
         } else if (data.type === 'retranscribe_stage') {
           setRetranscribeStage(data.stage)
         } else if (data.type === 'minutes_error') {
+          setRetranscribeStage(null)
           // 生成纪要失败（regenerate / retranscribe 共用终态事件）
           if (isRegenerating) {
             setIsRegenerating(false)
@@ -538,6 +541,10 @@ export default function MeetingDetail() {
           text={`${t('meeting.retranscribingStatus')} (v${pendingRetranscribeVersion})${stageSuffix()}`}
           hint={t('meeting.retranscribeHint')}
         />
+      )}
+      {/* 录音结束后后端自动精转（非手动触发）：跟随 retranscribe_stage 事件 */}
+      {!isRetranscribing && !isRegenerating && meeting.status === 'processing' && retranscribeStage && (
+        <TaskStatusBar text={`${t('meeting.autoRetranscribing')}${stageSuffix()}`} hint={t('meeting.autoRetranscribeHint')} />
       )}
       {retranscribeError && (
         <div className="bg-red-50 border-b border-red-200 px-6 py-2.5 flex items-center gap-3">

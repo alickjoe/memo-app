@@ -286,7 +286,7 @@ async fn update_meeting(State(s): State<Shared>, Path(id): Path<String>, body: B
 }
 
 async fn regenerate_minutes(State(s): State<Shared>, Path(id): Path<String>) -> Response {
-    let transcript = s.db.transcript_text(&id, None).unwrap_or_default();
+    let transcript = s.db.transcript_text(&id, s.db.latest_transcript_version(&id)).unwrap_or_default();
     if transcript.is_empty() {
         return err(StatusCode::NOT_FOUND, "No transcript found");
     }
@@ -336,13 +336,7 @@ async fn retranscribe_meeting(State(s): State<Shared>, Path(id): Path<String>) -
     if !audio_path.exists() {
         return err(StatusCode::NOT_FOUND, format!("Audio file not found: {}", audio_path.display()));
     }
-    let max_ver =
-        s.db.query_one("SELECT COALESCE(MAX(version), 0) FROM transcript_segments WHERE meeting_id = ?1", [&id])
-            .ok()
-            .flatten()
-            .and_then(|r| as_i64(&r[0]))
-            .unwrap_or(0);
-    let version = max_ver + 1;
+    let version = s.db.latest_transcript_version(&id).unwrap_or(0) + 1;
     let _ = s.db.execute("UPDATE meetings SET status = ?1 WHERE id = ?2", ["processing", &id]);
 
     let st = s.clone();

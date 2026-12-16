@@ -161,6 +161,14 @@ impl Db {
         Ok(rows.iter().map(|r| format!("[{}]: {}", py_str(&r[0]), py_str(&r[1]))).collect::<Vec<_>>().join("\n"))
     }
 
+    /// Highest transcript version of a meeting (`None` when it has no segments).
+    pub fn latest_transcript_version(&self, meeting_id: &str) -> Option<i64> {
+        self.query_one("SELECT MAX(version) FROM transcript_segments WHERE meeting_id = ?1", [meeting_id])
+            .ok()
+            .flatten()
+            .and_then(|r| as_i64(&r[0]))
+    }
+
     pub fn set_meeting_error(&self, meeting_id: &str, message: &str) {
         if let Err(e) = self
             .execute("UPDATE meetings SET status = 'error', error_message = ?1 WHERE id = ?2", [message, meeting_id])

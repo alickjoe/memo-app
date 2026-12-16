@@ -5,10 +5,14 @@ import { mockFetchRoutes } from '../../tests/helpers'
 import { useSettingsStore } from '../../stores/settings'
 
 class MockWebSocket {
+  static instances: MockWebSocket[] = []
   onmessage: ((event: { data: string }) => void) | null = null
   onerror: ((_err: unknown) => void) | null = null
   close = vi.fn()
   send = vi.fn()
+  constructor() {
+    MockWebSocket.instances.push(this)
+  }
 }
 
 vi.stubGlobal('WebSocket', MockWebSocket)
@@ -157,6 +161,39 @@ describe('MeetingDetail Page', () => {
     renderMeeting()
 
     expect(await screen.findByText('meeting.generating')).toBeInTheDocument()
+  })
+
+  it('shows auto-refine banner with stage while backend refines a finished recording', async () => {
+    MockWebSocket.instances = []
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/meetings/m1')) {
+        return {
+          meeting: { ...doneMeeting, status: 'processing' },
+          minutes: null,
+          transcripts: v1Segments,
+          transcript_versions: [1],
+        }
+      }
+      return {}
+    })
+
+    renderMeeting()
+    await screen.findByText('meeting.generating')
+    expect(screen.queryByText(/meeting.autoRetranscribing/)).not.toBeInTheDocument()
+
+    await waitFor(() => expect(MockWebSocket.instances.some((ws) => ws.onmessage)).toBe(true))
+    const ws = MockWebSocket.instances.find((w) => w.onmessage)!
+    act(() => {
+      ws.onmessage!({ data: JSON.stringify({ type: 'retranscribe_stage', stage: 'transcribing' }) })
+    })
+    expect(
+      await screen.findByText('meeting.autoRetranscribing — meeting.stageTranscribing'),
+    ).toBeInTheDocument()
+
+    act(() => {
+      ws.onmessage!({ data: JSON.stringify({ type: 'minutes_ready' }) })
+    })
+    await waitFor(() => expect(screen.queryByText(/meeting.autoRetranscribing/)).not.toBeInTheDocument())
   })
 
   it('edits and saves the meeting title', async () => {
