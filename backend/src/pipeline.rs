@@ -11,6 +11,7 @@ use crate::config::{RecordingConfig, CONTEXT_BYTES};
 use crate::db::now_iso;
 use crate::diarization::recluster::recluster_meeting;
 use crate::diarization::speaker::speaker_label;
+use crate::llm::prompts::DetailLevel;
 use crate::state::Shared;
 use crate::stt::truncate_chars;
 
@@ -134,6 +135,7 @@ pub fn push_minutes_error(state: &Shared, meeting_id: &str, message: &str) {
 }
 
 fn push_retranscribe_stage(state: &Shared, meeting_id: &str, stage: &str) {
+    state.update_task(meeting_id, None, Some(stage));
     state.ws.send(meeting_id, &json!({"type": "retranscribe_stage", "stage": stage}));
 }
 
@@ -347,6 +349,7 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
 /// minutes from it; fall back to the live transcript when the recording is missing or refinement fails.
 async fn finish_live_meeting(state: &Shared, meeting_id: &str) {
     let audio_path = crate::diarization::recluster::recordings_path(meeting_id);
+    let _task;
     if audio_path.exists() {
         let _ = state.db.execute(
             "UPDATE meetings SET audio_path = ?1 WHERE id = ?2 AND (audio_path IS NULL OR audio_path = '')",
@@ -354,6 +357,7 @@ async fn finish_live_meeting(state: &Shared, meeting_id: &str) {
         );
         let version = state.db.latest_transcript_version(meeting_id).unwrap_or(1) + 1;
         tracing::info!("Auto retranscribe after recording: meeting={} version={}", meeting_id, version);
+        _task = state.begin_task(meeting_id, "live_refine", Some(version));
         let _guard = state.retranscribe_lock.lock().await;
         match transcribe_new_version(state, meeting_id, &audio_path, version).await {
             Ok(n) => return finish_retranscribe(state, meeting_id, &audio_path, version, n).await,
@@ -361,12 +365,14 @@ async fn finish_live_meeting(state: &Shared, meeting_id: &str) {
                 tracing::warn!("Auto retranscribe failed for meeting {}, using live transcript: {}", meeting_id, e)
             }
         }
+        state.update_task(meeting_id, Some("minutes"), None);
     } else {
         tracing::warn!(
             "Recording not found for meeting {} ({}), skipping auto retranscribe",
             meeting_id,
             audio_path.display()
         );
+        _task = state.begin_task(meeting_id, "minutes", None);
     }
     recluster_if_enabled(state, meeting_id, None).await;
     let transcript = state.db.transcript_text(meeting_id, Some(1)).unwrap_or_default();
@@ -377,10 +383,20 @@ async fn finish_live_meeting(state: &Shared, meeting_id: &str) {
     }
 }
 
-/// Generate and store minutes + auto title, then mark the meeting done (or error).
+/// Generate and store minutes + auto title at the configured detail level, then mark the meeting done (or error).
 pub async fn generate_minutes(state: &Shared, meeting_id: &str, transcript: &str) {
-    tracing::info!("Generating minutes for meeting {}", meeting_id);
-    let minutes = match state.summarizer.summarize(transcript).await {
+    generate_minutes_with(state, meeting_id, transcript, configured_detail_level(state)).await
+}
+
+pub fn configured_detail_level(state: &Shared) -> DetailLevel {
+    let settings = state.db.settings_str().unwrap_or_default();
+    DetailLevel::from_setting(settings.get("llm_minutes_detail").map(String::as_str))
+}
+
+pub async fn generate_minutes_with(state: &Shared, meeting_id: &str, transcript: &str, level: DetailLevel) {
+    tracing::info!("Generating minutes for meeting {} (detail={})", meeting_id, level.as_str());
+    state.update_task(meeting_id, None, Some("minutes"));
+    let minutes = match state.summarizer.summarize(transcript, level).await {
         Ok(m) => m,
         Err(e) => {
             let msg = truncate_chars(&e.to_string(), 500);
@@ -391,7 +407,7 @@ pub async fn generate_minutes(state: &Shared, meeting_id: &str, transcript: &str
         }
     };
     let stored = state.db.execute(
-        "INSERT OR REPLACE INTO minutes (meeting_id, summary, key_points, action_items, next_steps, raw_response, generated_at, language) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR REPLACE INTO minutes (meeting_id, summary, key_points, action_items, next_steps, raw_response, generated_at, language, topics, decisions, key_figures, open_questions, detail_level) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             meeting_id,
             minutes.summary,
@@ -401,6 +417,11 @@ pub async fn generate_minutes(state: &Shared, meeting_id: &str, transcript: &str
             minutes.raw_response,
             now_iso(),
             state.summarizer.output_language(),
+            minutes.topics.to_string(),
+            minutes.decisions.to_string(),
+            minutes.key_figures.to_string(),
+            minutes.open_questions.to_string(),
+            level.as_str(),
         ],
     );
     if let Err(e) = stored {

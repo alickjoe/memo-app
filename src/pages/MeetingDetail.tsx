@@ -5,6 +5,7 @@ import MinutesPanel from '../components/MinutesPanel'
 import TranscriptStream from '../components/TranscriptStream'
 import TaskStatusBar from '../components/TaskStatusBar'
 import { useSettingsStore } from '../stores/settings'
+import type { Minutes, MinutesDetailLevel, MeetingTask } from '../types/minutes'
 
 interface Meeting {
   id: string
@@ -14,14 +15,6 @@ interface Meeting {
   created_at: string
   status: string
   error_message?: string | null
-}
-
-interface Minutes {
-  summary: string
-  key_points: string[]
-  action_items: string[]
-  next_steps: string
-  language?: string | null
 }
 
 interface TranscriptSegment {
@@ -53,6 +46,10 @@ export default function MeetingDetail() {
   const [regenerateDone, setRegenerateDone] = useState(false)
   const [taskError, setTaskError] = useState<{ kind: 'regenerate' | 'retranscribe'; message: string } | null>(null)
   const [retranscribeStage, setRetranscribeStage] = useState<string | null>(null)
+  const [task, setTask] = useState<MeetingTask | null>(null)
+  const [showRegenerateDialog, setShowRegenerateDialog] = useState(false)
+  const defaultDetailLevel = (useSettingsStore((s) => s.settings.llm_minutes_detail) || 'detailed') as MinutesDetailLevel
+  const [regenerateLevel, setRegenerateLevel] = useState<MinutesDetailLevel>(defaultDetailLevel)
   const wsRef = useRef<WebSocket | null>(null)
   const pollRef = useRef<NodeJS.Timeout | null>(null)
   const retranscribePollRef = useRef<NodeJS.Timeout | null>(null)
@@ -170,8 +167,20 @@ export default function MeetingDetail() {
           setActiveVersion(Math.max(...versions))
         }
         setTitle(data.meeting.title)
-        // 重转写完成检测：目标版本号已出现在转写列表中
-        if (pendingRetranscribeVersion !== null && versions.includes(pendingRetranscribeVersion)) {
+        // 后台任务状态由后端保存：离开页面再回来时据此恢复横幅与阶段
+        const current: MeetingTask | null = data.task ?? null
+        setTask(current)
+        if (current?.stage) setRetranscribeStage(current.stage)
+        if (current?.kind === 'retranscribe' && current.version !== null) {
+          setIsRetranscribing(true)
+          setPendingRetranscribeVersion(current.version)
+          if (!retranscribePollRef.current) startRetranscribePoll(current.version)
+        } else if (current?.kind === 'regenerate') {
+          regenPendingSeenRef.current = true
+          setIsRegenerating(true)
+        }
+        // 重转写完成检测：目标版本号已出现且后台任务结束
+        if (pendingRetranscribeVersion !== null && versions.includes(pendingRetranscribeVersion) && !current) {
           setIsRetranscribing(false)
           setPendingRetranscribeVersion(null)
           setRetranscribeError(false)
@@ -206,7 +215,14 @@ export default function MeetingDetail() {
     return ` — ${t(key)}`
   }
 
-  const handleRegenerate = async () => {
+  const openRegenerateDialog = () => {
+    if (isRegenerating || isRetranscribing) return
+    setRegenerateLevel(defaultDetailLevel)
+    setShowRegenerateDialog(true)
+  }
+
+  const handleRegenerate = async (level: MinutesDetailLevel) => {
+    setShowRegenerateDialog(false)
     if (isRegenerating || isRetranscribing) return
     regenPendingSeenRef.current = false
     setIsRegenerating(true)
@@ -214,7 +230,11 @@ export default function MeetingDetail() {
     setTaskError(null)
     try {
       const backendUrl = await window.electronAPI?.getBackendUrl()
-      const res = await fetch(`${backendUrl}/api/meetings/${id}/regenerate`, { method: 'POST' })
+      const res = await fetch(`${backendUrl}/api/meetings/${id}/regenerate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ detail_level: level }),
+      })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({ error: '' }))
         const msg: string = errData.error || ''
@@ -265,6 +285,42 @@ export default function MeetingDetail() {
     // meeting/error_message 通过闭包读取；deps 只保留状态触发源
   }, [isRegenerating, meeting?.status])
 
+  // 专用轮询：等待重转写目标版本出现或失败，兜底 WebSocket（点击按钮与回到页面恢复共用）
+  const startRetranscribePoll = (version: number) => {
+    if (retranscribePollRef.current) clearInterval(retranscribePollRef.current)
+    retranscribePollRef.current = setInterval(async () => {
+      try {
+        const pollUrl = await window.electronAPI?.getBackendUrl()
+        const pollRes = await fetch(`${pollUrl}/api/meetings/${id}`)
+        if (pollRes.ok) {
+          const pollData = await pollRes.json()
+          const versions: number[] = pollData.transcript_versions || []
+          // 成功：目标版本号出现且后台任务已结束
+          if (versions.includes(version) && !pollData.task) {
+            setIsRetranscribing(false)
+            setPendingRetranscribeVersion(null)
+            setRetranscribeError(false)
+            setActiveVersion(version)
+            manualVersionRef.current = false
+            loadMeeting()
+            if (retranscribePollRef.current) { clearInterval(retranscribePollRef.current); retranscribePollRef.current = null }
+            return
+          }
+          // 失败：状态变为 error（展示后端落库的具体原因）
+          if (pollData.meeting.status === 'error') {
+            setIsRetranscribing(false)
+            setPendingRetranscribeVersion(null)
+            setRetranscribeError(true)
+            const raw: string | null = pollData.meeting.error_message || null
+            setRetranscribeErrorMessage(localizeTaskError(raw) || t('meeting.retranscribeFailed'))
+            if (retranscribePollRef.current) { clearInterval(retranscribePollRef.current); retranscribePollRef.current = null }
+            return
+          }
+        }
+      } catch { /* ignore */ }
+    }, 2000)
+  }
+
   const handleRetranscribe = async () => {
     if (!id || !window.confirm(t('meeting.confirmRetranscribe'))) return
     setIsRetranscribing(true)
@@ -277,40 +333,8 @@ export default function MeetingDetail() {
       if (res.ok) {
         const data = await res.json()
         setPendingRetranscribeVersion(data.version)
-        if (retranscribePollRef.current) clearInterval(retranscribePollRef.current)
         setTimeout(() => loadMeeting(), 100)
-        // 专用轮询：等待版本出现或失败，兜底 WebSocket
-        retranscribePollRef.current = setInterval(async () => {
-          try {
-            const pollUrl = await window.electronAPI?.getBackendUrl()
-            const pollRes = await fetch(`${pollUrl}/api/meetings/${id}`)
-            if (pollRes.ok) {
-              const pollData = await pollRes.json()
-              const versions: number[] = pollData.transcript_versions || []
-              // 成功：目标版本号出现在列表中
-              if (versions.includes(data.version)) {
-                setIsRetranscribing(false)
-                setPendingRetranscribeVersion(null)
-                setRetranscribeError(false)
-                setActiveVersion(data.version)
-                manualVersionRef.current = false
-                loadMeeting()
-                if (retranscribePollRef.current) { clearInterval(retranscribePollRef.current); retranscribePollRef.current = null }
-                return
-              }
-              // 失败：状态变为 error（展示后端落库的具体原因）
-              if (pollData.meeting.status === 'error') {
-                setIsRetranscribing(false)
-                setPendingRetranscribeVersion(null)
-                setRetranscribeError(true)
-                const raw: string | null = pollData.meeting.error_message || null
-                setRetranscribeErrorMessage(localizeTaskError(raw) || t('meeting.retranscribeFailed'))
-                if (retranscribePollRef.current) { clearInterval(retranscribePollRef.current); retranscribePollRef.current = null }
-                return
-              }
-            }
-          } catch { /* ignore */ }
-        }, 2000)
+        startRetranscribePoll(data.version)
       } else {
         const errData = await res.json().catch(() => ({ error: '' }))
         const msg = errData.error || ''
@@ -338,14 +362,35 @@ export default function MeetingDetail() {
       .map((seg) => `[${seg.speaker}] ${seg.text}`)
       .join('\n')
 
+    const topics = minutes.topics ?? []
+    const list = (items: string[] | undefined, bullet: string) => (items ?? []).map((x) => `${bullet}${x}`).join('\n')
+    const topicLines = (headingPrefix: string) => topics
+      .map((tp) => [
+        `${headingPrefix}${tp.title}`,
+        tp.background && `${t('minutes.topicBackground')}: ${tp.background}`,
+        tp.discussion && `${t('minutes.topicDiscussion')}: ${tp.discussion}`,
+        tp.conclusion && `${t('minutes.topicConclusion')}: ${tp.conclusion}`,
+      ].filter(Boolean).join('\n'))
+      .join('\n\n')
+    // 与 MinutesPanel 相同顺序；详细档新增板块为空时省略
+    const sections = (markdown: boolean): [string, string, boolean][] => [
+      [t('export.summary'), minutes.summary, true],
+      [t('export.keyPoints'), list(minutes.key_points, '- '), true],
+      [t('minutes.topics'), topicLines(markdown ? '### ' : '* '), false],
+      [t('minutes.decisions'), list(minutes.decisions, '- '), false],
+      [t('minutes.keyFigures'), list(minutes.key_figures, '- '), false],
+      [t('export.actionItems'), list(minutes.action_items, markdown ? '- [ ] ' : '[ ] '), true],
+      [t('minutes.openQuestions'), list(minutes.open_questions, '- '), false],
+      [t('export.nextSteps'), minutes.next_steps, true],
+    ]
+
     if (type === 'markdown') {
       content = `# ${meeting?.title || t('export.title')}\n\n`
       content += `**${t('meeting.date')}**: ${meeting?.created_at}\n`
       content += `**${t('meeting.duration')}**: ${Math.floor((meeting?.duration_seconds || 0) / 60)} ${uiLanguage === 'zh' ? '分钟' : 'min'}\n\n`
-      content += `## ${t('export.summary')}\n${minutes.summary}\n\n`
-      content += `## ${t('export.keyPoints')}\n${minutes.key_points.map((p: string) => `- ${p}`).join('\n')}\n\n`
-      content += `## ${t('export.actionItems')}\n${minutes.action_items.map((a: string) => `- [ ] ${a}`).join('\n')}\n\n`
-      content += `## ${t('export.nextSteps')}\n${minutes.next_steps}\n\n`
+      for (const [title, body, always] of sections(true)) {
+        if (body || always) content += `## ${title}\n${body}\n\n`
+      }
       if (transcriptText) {
         content += `## ${t('export.transcript')}\n${transcriptText}\n`
       }
@@ -353,10 +398,9 @@ export default function MeetingDetail() {
       content = `${meeting?.title || t('export.title')}\n`
       content += `${t('meeting.date')}: ${meeting?.created_at}\n`
       content += `${t('meeting.duration')}: ${Math.floor((meeting?.duration_seconds || 0) / 60)} ${uiLanguage === 'zh' ? '分钟' : 'min'}\n\n`
-      content += `${t('export.summary')}:\n${minutes.summary}\n\n`
-      content += `${t('export.keyPoints')}:\n${minutes.key_points.map((p: string) => `- ${p}`).join('\n')}\n\n`
-      content += `${t('export.actionItems')}:\n${minutes.action_items.map((a: string) => `[ ] ${a}`).join('\n')}\n\n`
-      content += `${t('export.nextSteps')}:\n${minutes.next_steps}\n\n`
+      for (const [title, body, always] of sections(false)) {
+        if (body || always) content += `${title}:\n${body}\n\n`
+      }
       if (transcriptText) {
         content += `${t('export.transcript')}:\n${transcriptText}\n`
       }
@@ -481,7 +525,7 @@ export default function MeetingDetail() {
           </select>
         )}
         <button
-          onClick={handleRegenerate}
+          onClick={openRegenerateDialog}
           disabled={isRegenerating || isRetranscribing || meeting.status === 'processing' || meeting.status === 'recording'}
           className="px-3 py-1.5 text-sm border border-gray-200 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
         >
@@ -514,9 +558,52 @@ export default function MeetingDetail() {
         </button>
       </div>
 
+      {/* 重新生成纪要：本次使用的详细程度（不修改全局设置） */}
+      {showRegenerateDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" role="dialog">
+          <div className="bg-white rounded-lg shadow-lg p-5 w-80 space-y-4">
+            <h2 className="text-sm font-semibold text-gray-800">{t('meeting.regenerateDialogTitle')}</h2>
+            <div>
+              <label htmlFor="regenerate-level" className="block text-sm text-gray-500 mb-1">
+                {t('settings.minutesDetail')}
+              </label>
+              <select
+                id="regenerate-level"
+                value={regenerateLevel}
+                onChange={(e) => setRegenerateLevel(e.target.value as MinutesDetailLevel)}
+                className="w-full px-3 py-2 border border-gray-200 rounded-md text-sm"
+              >
+                <option value="concise">{t('settings.minutesDetailConcise')}</option>
+                <option value="standard">{t('settings.minutesDetailStandard')}</option>
+                <option value="detailed">{t('settings.minutesDetailDetailed')}</option>
+              </select>
+              <p className="text-xs text-gray-400 mt-1">{t('meeting.regenerateDialogHint')}</p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setShowRegenerateDialog(false)}
+                className="px-3 py-1.5 text-sm border border-gray-200 rounded-md hover:bg-gray-50"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={() => handleRegenerate(regenerateLevel)}
+                className="px-3 py-1.5 text-sm bg-primary-500 text-white rounded-md hover:bg-primary-600"
+              >
+                {t('meeting.regenerateConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 任务进行中 / 结果反馈横幅 */}
       {isRegenerating && (
-        <TaskStatusBar text={t('meeting.regenerating')} hint={t('meeting.retranscribeHint')} />
+        <TaskStatusBar
+          text={t('meeting.regenerating')}
+          hint={t('meeting.retranscribeHint')}
+          startedAt={task?.kind === 'regenerate' ? task.started_at : null}
+        />
       )}
       {regenerateDone && (
         <div className="bg-green-50 border-b border-green-200 px-6 py-2.5">
@@ -540,11 +627,21 @@ export default function MeetingDetail() {
         <TaskStatusBar
           text={`${t('meeting.retranscribingStatus')} (v${pendingRetranscribeVersion})${stageSuffix()}`}
           hint={t('meeting.retranscribeHint')}
+          startedAt={task?.kind === 'retranscribe' ? task.started_at : null}
         />
       )}
-      {/* 录音结束后后端自动精转（非手动触发）：跟随 retranscribe_stage 事件 */}
-      {!isRetranscribing && !isRegenerating && meeting.status === 'processing' && retranscribeStage && (
-        <TaskStatusBar text={`${t('meeting.autoRetranscribing')}${stageSuffix()}`} hint={t('meeting.autoRetranscribeHint')} />
+      {/* 录音结束后后端自动精转（非手动触发）：由后端 task 或 retranscribe_stage 事件驱动 */}
+      {!isRetranscribing && !isRegenerating && meeting.status === 'processing'
+        && (task?.kind === 'live_refine' || (!task && retranscribeStage)) && (
+        <TaskStatusBar
+          text={`${t('meeting.autoRetranscribing')}${stageSuffix()}`}
+          hint={t('meeting.autoRetranscribeHint')}
+          startedAt={task?.started_at}
+        />
+      )}
+      {!isRetranscribing && !isRegenerating && meeting.status === 'processing'
+        && (task?.kind === 'import' || task?.kind === 'minutes') && (
+        <TaskStatusBar text={t('meeting.generating')} startedAt={task.started_at} />
       )}
       {retranscribeError && (
         <div className="bg-red-50 border-b border-red-200 px-6 py-2.5 flex items-center gap-3">

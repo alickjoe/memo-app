@@ -47,6 +47,7 @@ const fullSettings = {
   recording_vad_silence_frames: '8',
   recording_vad_speech_confirm_frames: '3',
   recording_vad_hangover_frames: '3',
+  llm_minutes_detail: 'detailed',
 }
 
 function renderDashboard() {
@@ -79,6 +80,67 @@ describe('Dashboard Page', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  const meetingListCalls = () =>
+    vi.mocked(global.fetch).mock.calls.filter(
+      ([input, init]) => typeof input === 'string' && input.endsWith('/api/meetings') && (!init?.method || init.method === 'GET'),
+    ).length
+
+  it('polls while a meeting is in progress and stops once it is done', async () => {
+    vi.useFakeTimers()
+    let status: 'processing' | 'done' = 'processing'
+    mockFetchRoutes((url, init) => {
+      if (url.endsWith('/api/meetings') && (!init?.method || init.method === 'GET')) {
+        return { meetings: [{ ...meetings[0], status }] }
+      }
+      return {}
+    })
+    renderDashboard()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('meetingCard.processing')).toBeInTheDocument()
+    const initial = meetingListCalls()
+
+    status = 'done'
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000)
+    })
+    expect(screen.getByText('meetingCard.done')).toBeInTheDocument()
+    const afterDone = meetingListCalls()
+    expect(afterDone).toBe(initial + 1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000)
+    })
+    expect(meetingListCalls()).toBe(afterDone)
+  })
+
+  it('does not poll when no meeting is in progress, but refreshes on window focus', async () => {
+    vi.useFakeTimers()
+    mockFetchRoutes((url, init) => {
+      if (url.endsWith('/api/meetings') && (!init?.method || init.method === 'GET')) {
+        return { meetings: [meetings[0]] }
+      }
+      return {}
+    })
+    renderDashboard()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    const initial = meetingListCalls()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000)
+    })
+    expect(meetingListCalls()).toBe(initial)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(meetingListCalls()).toBe(initial + 1)
   })
 
   it('renders meeting list with status badges and count', async () => {

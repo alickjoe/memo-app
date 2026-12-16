@@ -21,6 +21,27 @@ export default function Dashboard() {
     fetchSettings()
   }, [fetchMeetings, fetchSettings])
 
+  // 有录制中 / 处理中的会议时每 3 秒刷新列表状态，全部结束后停止
+  const hasActive = meetings.some((m) => m.status === 'recording' || m.status === 'processing')
+  useEffect(() => {
+    if (!hasActive) return
+    const timer = setInterval(() => fetchMeetings({ silent: true }), 3000)
+    return () => clearInterval(timer)
+  }, [hasActive, fetchMeetings])
+
+  // 窗口重新获得焦点（如从托盘恢复）时立即刷新一次
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === 'visible') fetchMeetings({ silent: true })
+    }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [fetchMeetings])
+
   // Sync i18n language with persisted ui_language setting
   useEffect(() => {
     if (settings.ui_language && settings.ui_language !== i18n.language) {

@@ -65,6 +65,7 @@ const fullSettings = {
   recording_vad_silence_frames: '8',
   recording_vad_speech_confirm_frames: '3',
   recording_vad_hangover_frames: '3',
+  llm_minutes_detail: 'detailed',
 }
 
 let createObjectURLMock: ReturnType<typeof vi.fn>
@@ -399,6 +400,11 @@ describe('MeetingDetail Page', () => {
     expect(btn).toBeEnabled()
 
     fireEvent.click(btn)
+    // 弹出选档框：默认选中全局设置（详细），改为标准后确认
+    const levelSelect = screen.getByLabelText('settings.minutesDetail') as HTMLSelectElement
+    expect(levelSelect.value).toBe('detailed')
+    fireEvent.change(levelSelect, { target: { value: 'standard' } })
+    fireEvent.click(screen.getByRole('button', { name: 'meeting.regenerateConfirm' }))
     // 点击同步进入加载态（POST 尚未返回）：按钮文案切换且禁用。
     // 按钮与 TaskStatusBar 都渲染 meeting.regenerating 文案，用 getByRole 精确锁定按钮
     expect(screen.getByRole('button', { name: 'meeting.regenerating' })).toBeDisabled()
@@ -407,6 +413,10 @@ describe('MeetingDetail Page', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0)
     })
+    const post = vi.mocked(global.fetch).mock.calls.find(
+      ([input, init]) => typeof input === 'string' && input.endsWith('/regenerate') && init?.method === 'POST',
+    )
+    expect(JSON.parse((post![1] as RequestInit).body as string)).toEqual({ detail_level: 'standard' })
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200)
     })
@@ -436,6 +446,7 @@ describe('MeetingDetail Page', () => {
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'meeting.regenerate' }))
+    fireEvent.click(screen.getByRole('button', { name: 'meeting.regenerateConfirm' }))
     expect(screen.getByRole('button', { name: 'meeting.regenerating' })).toBeDisabled()
 
     // POST 返回 → loadMeeting 拉到 error 状态 → 失败横幅展示后端落库的具体原因
@@ -448,5 +459,103 @@ describe('MeetingDetail Page', () => {
     expect(screen.getByText(/meeting.regenerateFailed: api key invalid/)).toBeInTheDocument()
     expect(screen.getByText('meeting.dismissError')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'meeting.regenerate' })).toBeEnabled()
+  })
+
+  it('restores the re-transcribe banner and stage from the backend task after returning', async () => {
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/meetings/m1')) {
+        return {
+          meeting: { ...doneMeeting, status: 'processing' },
+          minutes,
+          transcripts: v1Segments,
+          transcript_versions: [1],
+          task: { kind: 'retranscribe', stage: 'reclustering', version: 2, started_at: new Date(Date.now() - 65000).toISOString() },
+        }
+      }
+      return {}
+    })
+    renderMeeting()
+    expect(
+      await screen.findByText('meeting.retranscribingStatus (v2) — meeting.stageReclustering'),
+    ).toBeInTheDocument()
+    // 计时从任务真实开始时间算起
+    expect(screen.getByText(/^1m\d+s$/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'meeting.retranscribing' })).toBeDisabled()
+  })
+
+  it('restores the regenerate state from the backend task', async () => {
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/meetings/m1')) {
+        return {
+          meeting: { ...doneMeeting, status: 'processing' },
+          minutes,
+          transcripts: v1Segments,
+          transcript_versions: [1],
+          task: { kind: 'regenerate', stage: 'minutes', version: null, started_at: new Date().toISOString() },
+        }
+      }
+      return {}
+    })
+    renderMeeting()
+    expect(await screen.findByRole('button', { name: 'meeting.regenerating' })).toBeDisabled()
+  })
+
+  it('shows auto-refine banner from the backend task without waiting for a WS event', async () => {
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/meetings/m1')) {
+        return {
+          meeting: { ...doneMeeting, status: 'processing' },
+          minutes: null,
+          transcripts: v1Segments,
+          transcript_versions: [1],
+          task: { kind: 'live_refine', stage: 'transcribing', version: 2, started_at: new Date().toISOString() },
+        }
+      }
+      return {}
+    })
+    renderMeeting()
+    expect(
+      await screen.findByText('meeting.autoRetranscribing — meeting.stageTranscribing'),
+    ).toBeInTheDocument()
+  })
+
+  it('renders and exports detailed minutes sections only when present', async () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const detailed = {
+      ...minutes,
+      topics: [{ title: 'Thailand rollout', background: 'Fees', discussion: 'Options compared', conclusion: 'Week 15' }],
+      decisions: ['Postpone to week 15'],
+      key_figures: [],
+      open_questions: ['Confirm with CPO'],
+      detail_level: 'detailed',
+    }
+    mockFetchRoutes((url) => {
+      if (url.endsWith('/api/meetings/m1')) {
+        return { meeting: doneMeeting, minutes: detailed, transcripts: v1Segments, transcript_versions: [1] }
+      }
+      return {}
+    })
+    renderMeeting()
+    expect(await screen.findByText('Thailand rollout')).toBeInTheDocument()
+    expect(screen.getByText('minutes.decisions')).toBeInTheDocument()
+    expect(screen.getByText('Confirm with CPO')).toBeInTheDocument()
+    expect(screen.queryByText('minutes.keyFigures')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('meeting.exportMd'))
+    await waitFor(() => expect(createObjectURLMock).toHaveBeenCalled())
+    const content = await (createObjectURLMock.mock.calls[0][0] as Blob).text()
+    expect(content).toContain('## minutes.topics\n### Thailand rollout\nminutes.topicBackground: Fees')
+    expect(content).toContain('## minutes.decisions\n- Postpone to week 15')
+    expect(content).toContain('## minutes.openQuestions\n- Confirm with CPO')
+    expect(content).not.toContain('minutes.keyFigures')
+    expect(clickSpy).toHaveBeenCalled()
+  })
+
+  it('omits detailed sections for older minutes', async () => {
+    renderMeeting()
+    await screen.findByText('Discussed Q3 roadmap')
+    for (const key of ['minutes.topics', 'minutes.decisions', 'minutes.keyFigures', 'minutes.openQuestions']) {
+      expect(screen.queryByText(key)).not.toBeInTheDocument()
+    }
   })
 })

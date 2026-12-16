@@ -12,7 +12,7 @@ export interface Meeting {
 interface MeetingState {
   meetings: Meeting[]
   loading: boolean
-  fetchMeetings: () => Promise<void>
+  fetchMeetings: (options?: { silent?: boolean }) => Promise<void>
   addMeeting: (meeting: Meeting) => void
   updateMeeting: (id: string, updates: Partial<Meeting>) => void
   deleteMeeting: (id: string) => Promise<void>
@@ -22,8 +22,9 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
   meetings: [],
   loading: false,
 
-  fetchMeetings: async () => {
-    set({ loading: true })
+  fetchMeetings: async (options) => {
+    // 后台轮询刷新不切换 loading，避免列表闪动
+    if (!options?.silent) set({ loading: true })
     try {
       const backendUrl = await window.electronAPI?.getBackendUrl()
       if (!backendUrl) return
