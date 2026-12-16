@@ -15,6 +15,12 @@ use crate::state::Shared;
 use crate::stt::truncate_chars;
 
 const BYTES_PER_SEC: f64 = 16000.0 * 2.0;
+/// VAD segments with less speech than this only end after a long pause (`SHORT_SEGMENT_PAUSE_FRAMES`).
+const MIN_SEGMENT_SECS: f64 = 3.0;
+/// 2 s of silence (100 ms frames) ends a segment shorter than `MIN_SEGMENT_SECS`.
+const SHORT_SEGMENT_PAUSE_FRAMES: u32 = 20;
+/// Trailing characters of the previous transcript passed to STT as the Whisper `prompt`.
+const PROMPT_CHARS: usize = 100;
 
 struct SegmentCtx {
     speaker_idx: usize,
@@ -22,10 +28,26 @@ struct SegmentCtx {
     segment_count: usize,
     discarded: usize,
     prev_tail: Vec<u8>,
+    prev_text: String,
 }
 
 fn tail(bytes: &[u8], n: usize) -> Vec<u8> {
     bytes[bytes.len() - n.min(bytes.len())..].to_vec()
+}
+
+fn tail_chars(text: &str, n: usize) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(n)).collect()
+}
+
+impl SegmentCtx {
+    fn prompt(&self) -> Option<&str> {
+        Some(self.prev_text.as_str()).filter(|t| !t.is_empty())
+    }
+
+    fn remember_text(&mut self, text: &str) {
+        self.prev_text = tail_chars(&format!("{}{}", self.prev_text, text), PROMPT_CHARS);
+    }
 }
 
 /// Diarize + transcribe + store + push one speech segment.
@@ -59,9 +81,10 @@ async fn transcribe_segment(
 
     let mut asr_input = ctx.prev_tail.clone();
     asr_input.extend_from_slice(&segment);
-    match state.stt.transcribe_with_validation(&asr_input).await {
+    match state.stt.transcribe_with_prompt(&asr_input, ctx.prompt()).await {
         Some(text) => {
             ctx.segment_count += 1;
+            ctx.remember_text(&text);
             if let Err(e) = state.db.execute(
                 "INSERT INTO transcript_segments (meeting_id, speaker, start_time, end_time, text) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![meeting_id, label, start, end, text],
@@ -155,13 +178,22 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
         config.vad_hangover_frames,
     );
 
-    let mut ctx =
-        SegmentCtx { speaker_idx: 0, last_speaker: String::new(), segment_count: 0, discarded: 0, prev_tail: vec![] };
+    let mut ctx = SegmentCtx {
+        speaker_idx: 0,
+        last_speaker: String::new(),
+        segment_count: 0,
+        discarded: 0,
+        prev_tail: vec![],
+        prev_text: String::new(),
+    };
     let mut buffer: Vec<u8> = vec![];
     let mut audio_offset = 0.0f64;
     let mut segment_start = 0.0f64;
     let (mut chunks_read, mut timeouts, mut silence_count) = (0u64, 0u64, 0u32);
     let mut fixed_accumulated = 0.0f64;
+    // VAD segmentation: `buffer[..speech_end]` ends at the last speech frame (pauses inside are kept);
+    // a too-short fragment stays in `buffer` (with `in_segment = false`) and is merged into the next one
+    let (mut in_segment, mut speech_end, mut speech_bytes) = (false, 0usize, 0usize);
 
     while state.capture.is_active() {
         let Some(chunk) = state.capture.read_chunk(Duration::from_secs(1)).await else {
@@ -199,21 +231,32 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
             match vad_state {
                 VadState::Speech | VadState::Hangover | VadState::Pending => {
                     silence_count = 0;
-                    if buffer.is_empty() {
-                        segment_start = audio_offset;
+                    if !in_segment {
+                        in_segment = true;
+                        if buffer.is_empty() {
+                            segment_start = audio_offset;
+                        }
                         tracing::info!("Pipeline: speech start at offset={:.1}s", audio_offset);
                     }
                     buffer.extend_from_slice(&chunk);
+                    speech_bytes += chunk.len();
+                    speech_end = buffer.len();
                 }
                 VadState::Silence => {
-                    if !buffer.is_empty() {
+                    if in_segment {
                         silence_count += 1;
+                        buffer.extend_from_slice(&chunk);
                     }
                 }
             }
-            if !buffer.is_empty() {
+            if in_segment {
                 let buffer_duration = buffer.len() as f64 / BYTES_PER_SEC;
-                let reason = if silence_count >= config.vad_silence_frames {
+                let pause_frames = if (speech_bytes as f64 / BYTES_PER_SEC) < MIN_SEGMENT_SECS {
+                    config.vad_silence_frames.max(SHORT_SEGMENT_PAUSE_FRAMES)
+                } else {
+                    config.vad_silence_frames
+                };
+                let reason = if silence_count >= pause_frames {
                     Some("long_pause")
                 } else if strategy == "hybrid" && buffer_duration >= config.max_segment_duration {
                     Some("max_duration")
@@ -223,25 +266,22 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
                     None
                 };
                 if let Some(reason) = reason {
-                    let seg = std::mem::take(&mut buffer);
-                    if seg.len() >= config.min_speech_bytes {
-                        transcribe_segment(
-                            &state,
-                            &meeting_id,
-                            seg,
-                            segment_start,
-                            audio_offset + chunk_duration,
-                            &mut ctx,
-                            reason,
-                        )
-                        .await;
+                    let trailing_silence = (buffer.len() - speech_end) as f64 / BYTES_PER_SEC;
+                    let segment_end = audio_offset + chunk_duration - trailing_silence;
+                    buffer.truncate(speech_end);
+                    if speech_bytes >= config.min_speech_bytes {
+                        let seg = std::mem::take(&mut buffer);
+                        speech_bytes = 0;
+                        transcribe_segment(&state, &meeting_id, seg, segment_start, segment_end, &mut ctx, reason)
+                            .await;
                     } else {
-                        tracing::debug!(
-                            "Pipeline: segment too short ({:.1}s), skipped",
-                            seg.len() as f64 / BYTES_PER_SEC
+                        tracing::info!(
+                            "Pipeline: short fragment ({:.1}s speech) kept for merging into the next segment",
+                            speech_bytes as f64 / BYTES_PER_SEC
                         );
-                        ctx.prev_tail = tail(&seg, config.context_bytes);
                     }
+                    speech_end = buffer.len();
+                    in_segment = false;
                     silence_count = 0;
                     state.vad.lock().unwrap().reset_state();
                 }
@@ -261,20 +301,28 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
         }
     }
 
-    // Remaining buffer
+    // Remaining buffer (VAD: drop trailing silence)
+    let mut final_end = audio_offset;
+    if strategy != "fixed" {
+        final_end -= (buffer.len() - speech_end) as f64 / BYTES_PER_SEC;
+        buffer.truncate(speech_end);
+    }
     if buffer.len() >= config.min_speech_bytes {
         let mut asr_input = ctx.prev_tail.clone();
         asr_input.extend_from_slice(&buffer);
-        if let Some(text) = state.stt.transcribe_with_validation(&asr_input).await {
+        if let Some(text) = state.stt.transcribe_with_prompt(&asr_input, ctx.prompt()).await {
             ctx.segment_count += 1;
             let final_speaker =
                 if ctx.last_speaker.is_empty() { speaker_label(ctx.speaker_idx + 1) } else { ctx.last_speaker.clone() };
             let _ = state.db.execute(
                 "INSERT INTO transcript_segments (meeting_id, speaker, start_time, end_time, text) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![meeting_id, final_speaker, segment_start, audio_offset, text],
+                rusqlite::params![meeting_id, final_speaker, segment_start, final_end, text],
             );
             tracing::info!("Pipeline: final segment transcribed: dur={:.1}s", buffer.len() as f64 / BYTES_PER_SEC);
         }
+    } else if !buffer.is_empty() {
+        ctx.discarded += 1;
+        tracing::info!("Pipeline: final fragment too short ({:.1}s), skipped", buffer.len() as f64 / BYTES_PER_SEC);
     }
 
     state.active_configs.lock().unwrap().remove(&meeting_id);
@@ -283,11 +331,6 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
         "UPDATE meetings SET duration_seconds = ?1, status = ?2 WHERE id = ?3",
         rusqlite::params![audio_offset as i64, "processing", meeting_id],
     );
-    recluster_if_enabled(&state, &meeting_id, None).await;
-    let transcript = state.db.transcript_text(&meeting_id, None).unwrap_or_default();
-    if !transcript.is_empty() {
-        generate_minutes(&state, &meeting_id, &transcript).await;
-    }
     tracing::info!(
         "Pipeline completed for meeting {}: {} chunks, {} timeouts, {} segments transcribed, {} discarded, {}s duration",
         meeting_id,
@@ -297,6 +340,41 @@ pub async fn process_audio_pipeline(state: Shared, meeting_id: String) {
         ctx.discarded,
         audio_offset as i64
     );
+    finish_live_meeting(&state, &meeting_id).await;
+}
+
+/// After a live recording: re-transcribe the full WAV into a new (default) version and build the
+/// minutes from it; fall back to the live transcript when the recording is missing or refinement fails.
+async fn finish_live_meeting(state: &Shared, meeting_id: &str) {
+    let audio_path = crate::diarization::recluster::recordings_path(meeting_id);
+    if audio_path.exists() {
+        let _ = state.db.execute(
+            "UPDATE meetings SET audio_path = ?1 WHERE id = ?2 AND (audio_path IS NULL OR audio_path = '')",
+            rusqlite::params![audio_path.to_string_lossy().to_string(), meeting_id],
+        );
+        let version = state.db.latest_transcript_version(meeting_id).unwrap_or(1) + 1;
+        tracing::info!("Auto retranscribe after recording: meeting={} version={}", meeting_id, version);
+        let _guard = state.retranscribe_lock.lock().await;
+        match transcribe_new_version(state, meeting_id, &audio_path, version).await {
+            Ok(n) => return finish_retranscribe(state, meeting_id, &audio_path, version, n).await,
+            Err(e) => {
+                tracing::warn!("Auto retranscribe failed for meeting {}, using live transcript: {}", meeting_id, e)
+            }
+        }
+    } else {
+        tracing::warn!(
+            "Recording not found for meeting {} ({}), skipping auto retranscribe",
+            meeting_id,
+            audio_path.display()
+        );
+    }
+    recluster_if_enabled(state, meeting_id, None).await;
+    let transcript = state.db.transcript_text(meeting_id, Some(1)).unwrap_or_default();
+    if transcript.is_empty() {
+        let _ = state.db.execute("UPDATE meetings SET status = 'done' WHERE id = ?1", [meeting_id]);
+    } else {
+        generate_minutes(state, meeting_id, &transcript).await;
+    }
 }
 
 /// Generate and store minutes + auto title, then mark the meeting done (or error).
@@ -354,45 +432,65 @@ pub async fn do_retranscribe(state: Shared, meeting_id: String, audio_path: Path
         state.db.set_meeting_error(&meeting_id, &msg);
         push_minutes_error(&state, &meeting_id, &msg);
     };
-    push_retranscribe_stage(&state, &meeting_id, "transcribing");
-    let segments = match state.stt.transcribe_file(&audio_path).await {
+    match transcribe_new_version(&state, &meeting_id, &audio_path, version).await {
+        Ok(n) => finish_retranscribe(&state, &meeting_id, &audio_path, version, n).await,
+        Err(e) => fail(e),
+    }
+}
+
+/// Offline STT of the whole recording, stored as transcript `version` (nothing is kept on failure).
+async fn transcribe_new_version(
+    state: &Shared,
+    meeting_id: &str,
+    audio_path: &Path,
+    version: i64,
+) -> Result<usize, String> {
+    push_retranscribe_stage(state, meeting_id, "transcribing");
+    let segments = match state.stt.transcribe_file(audio_path).await {
         Ok(s) => s,
         Err(e) => {
             tracing::error!("Retranscribe error for meeting {}: {}", meeting_id, e);
-            return fail(e.to_string());
+            return Err(e.to_string());
         }
     };
     if segments.is_empty() {
         tracing::warn!("Retranscribe produced no segments for meeting {}", meeting_id);
-        return fail("transcription produced no text (check STT settings and audio file)".into());
+        return Err("transcription produced no text (check STT settings and audio file)".into());
     }
     for (i, seg) in segments.iter().enumerate() {
         if let Err(e) = state.db.execute(
             "INSERT INTO transcript_segments (meeting_id, speaker, start_time, end_time, text, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![meeting_id, speaker_label(i + 1), seg.start_time, seg.end_time, seg.text, version],
         ) {
-            return fail(e.to_string());
+            let _ = state.db.execute(
+                "DELETE FROM transcript_segments WHERE meeting_id = ?1 AND version = ?2",
+                rusqlite::params![meeting_id, version],
+            );
+            return Err(e.to_string());
         }
     }
     tracing::info!("Retranscribe stored {} segments (version {}) for meeting {}", segments.len(), version, meeting_id);
+    Ok(segments.len())
+}
+
+/// Recluster + minutes for a freshly stored transcript version; pushes `retranscribe_done` on success.
+async fn finish_retranscribe(state: &Shared, meeting_id: &str, audio_path: &Path, version: i64, segments: usize) {
     if state.recluster_enabled() {
-        push_retranscribe_stage(&state, &meeting_id, "reclustering");
-        recluster_if_enabled(&state, &meeting_id, Some(&audio_path)).await;
+        push_retranscribe_stage(state, meeting_id, "reclustering");
+        recluster_if_enabled(state, meeting_id, Some(audio_path)).await;
     }
-    push_retranscribe_stage(&state, &meeting_id, "minutes");
-    let transcript = state.db.transcript_text(&meeting_id, Some(version)).unwrap_or_default();
-    generate_minutes(&state, &meeting_id, &transcript).await;
+    push_retranscribe_stage(state, meeting_id, "minutes");
+    let transcript = state.db.transcript_text(meeting_id, Some(version)).unwrap_or_default();
+    generate_minutes(state, meeting_id, &transcript).await;
     // generate_minutes owns the final status on failure; only report success when it is done
     let status = state
         .db
-        .query_one("SELECT status FROM meetings WHERE id = ?1", [&meeting_id])
+        .query_one("SELECT status FROM meetings WHERE id = ?1", [meeting_id])
         .ok()
         .flatten()
         .and_then(|r| r[0].as_str().map(str::to_string));
     if status.as_deref() == Some("done") {
-        state
-            .ws
-            .send(&meeting_id, &json!({"type": "retranscribe_done", "version": version, "segments": segments.len()}));
+        state.ws.send(meeting_id, &json!({"type": "retranscribe_done", "version": version, "segments": segments}));
     }
 }
 

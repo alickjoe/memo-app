@@ -95,7 +95,7 @@ cargo test
 ```
 
 - Unit tests: STT validation and sentence splitting, LLM parsing/salvage/chunk retry/fallback, VAD hysteresis, mel + voiceprint parity with the Python reference, online clustering, AHC, recluster DB rewrite, WAV I/O, device fallback and switch notifications, config loading.
-- `tests/api.rs` integration tests: recording API, settings, engine status, six segmentation scenarios, WebSocket message format, task failure feedback, startup watchdog, re-transcription versions and stage events, meeting CRUD.
+- `tests/api.rs` integration tests: recording API, settings, engine status, eight segmentation scenarios (including short-fragment merging and minimum segment length), WebSocket message format, task failure feedback, startup watchdog, re-transcription versions and stage events, automatic post-recording refinement and its fallback, meeting CRUD.
 - The Windows-only WASAPI code is linted and tested on `windows-latest` by the Build & Release workflow (`cargo clippy` + `cargo test`).
 
 ## 8. Development Tips
@@ -103,3 +103,18 @@ cargo test
 - After changing the backend, rebuild and restart it (`.\dev.ps1` runs `cargo build` automatically); frontend hot reload does not reload the backend.
 - The first build downloads the prebuilt ONNX Runtime library (tens of MB); later builds use the cargo cache.
 - To regenerate the models or the parity reference, follow the instructions at the top of `backend/scripts/export_models.py` in a temporary Python environment (Python is not needed at runtime).
+
+## 9. Live Segmentation and Post-Recording Refinement (v2.1)
+
+With short pauses (e.g. `silence_frames=3`, `hangover_frames=1`, about 0.4 s) the v2.0 live VAD segmentation chopped sentences into many sub-second fragments and dropped them, so the live transcript covered less than 10 % of a recording. v2.1 changes (`backend/src/pipeline.rs`):
+
+| Mechanism | Behaviour |
+|-----------|-----------|
+| Keep pauses inside a segment | Silence frames after speech starts are buffered too; trailing silence is trimmed before STT and excluded from the segment end time |
+| Minimum segment length | A segment with less than `MIN_SEGMENT_SECS` (3 s) of speech only ends after a `SHORT_SEGMENT_PAUSE_FRAMES` (20 frames = 2 s) pause; from 3 s on it ends after `vad_silence_frames` |
+| Merge short fragments | A fragment that still has less than 1 s of speech (`min_speech_bytes`) when cut is no longer dropped; it is kept and transcribed together with the next segment (the long pause in between is not included) |
+| Text context | The last 100 characters of the previous transcript are sent as the Whisper `prompt`; if the provider rejects it with a 4xx, the request is retried once without `prompt`. Audio context stays 0.25 s (longer audio context makes the segment start repeat the previous words) |
+| Automatic refinement | When a recording stops, `recordings/{id}.wav` is re-transcribed offline as a whole file (same as the manual "Re-transcribe"), stored as a new version (v2) that becomes the default, and the minutes are generated from it; the live transcript is kept as v1. If refinement fails or the recording is missing, the minutes fall back to the live transcript |
+| Regenerate minutes | `/regenerate` uses only the latest transcript version instead of mixing versions |
+
+Refinement pushes the same `retranscribe_stage` / `retranscribe_done` events as a manual re-transcription; the meeting page shows a "Refining the transcript from the full recording" banner from them.

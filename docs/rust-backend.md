@@ -95,7 +95,7 @@ cargo test
 ```
 
 - 单元测试覆盖：STT 校验与分句、LLM 解析/抢救/分段重试/降级、VAD 滞回、mel 与声纹嵌入对齐 Python 基准、在线聚类、AHC、重聚类落库、WAV 读写、设备回退与切换通知、配置加载。
-- `tests/api.rs` 集成测试覆盖：录制 API、设置读写、引擎状态、六种分段场景、WebSocket 消息格式、任务失败反馈、启动看门狗、重转写版本与阶段事件、会议增删改。
+- `tests/api.rs` 集成测试覆盖：录制 API、设置读写、引擎状态、八种分段场景（含短段合并与最短段长）、WebSocket 消息格式、任务失败反馈、启动看门狗、重转写版本与阶段事件、录音结束自动精转与失败回退、会议增删改。
 - Windows 专属的 WASAPI 代码由 Build & Release workflow 在 `windows-latest` 上执行 clippy 与 `cargo test`。
 
 ## 8. 开发提示
@@ -103,3 +103,18 @@ cargo test
 - 修改后端后需重新编译并重启（`.\dev.ps1` 会自动 `cargo build`）；前端热更新不会重载后端。
 - 首次编译会下载 ONNX Runtime 预编译库（约数十 MB），之后走 cargo 缓存。
 - 如需重新生成模型或对齐基准，按 `backend/scripts/export_models.py` 顶部说明创建临时 Python 环境运行即可（运行时不需要 Python）。
+
+## 9. 实时分段与会后精转（v2.1）
+
+v2.0 的实时 VAD 分段在停顿阈值较短时（如 `silence_frames=3`、`hangover_frames=1`，约 0.4 秒）会把句子切成大量不足 1 秒的碎片并直接丢弃，同一份录音实时只覆盖不到 10% 的音频。v2.1 调整如下（`backend/src/pipeline.rs`）：
+
+| 机制 | 行为 |
+|------|------|
+| 段内停顿保留 | 语音开始后的静音帧也写入缓冲，送 STT 前裁掉段尾静音；段结束时间不含尾部停顿 |
+| 最短段长 | 语音不足 `MIN_SEGMENT_SECS`（3 秒）的段，需停顿达到 `SHORT_SEGMENT_PAUSE_FRAMES`（20 帧 = 2 秒）才切；达到 3 秒后按 `vad_silence_frames` 切 |
+| 短碎片合并 | 切段时语音仍不足 1 秒（`min_speech_bytes`）的碎片不再丢弃，保留并与下一段合并转写（中间的长停顿不计入） |
+| 文字上下文 | 上一段转写的末尾 100 字作为 Whisper `prompt` 传入；服务端以 4xx 拒绝时自动去掉 `prompt` 重试一次。音频上下文仍为 0.25 秒（更长会导致段首重复转写） |
+| 会后自动精转 | 录音结束后自动对 `recordings/{id}.wav` 做离线整文件转写（与手动「重新转写」相同），存为新版本（v2）并作为默认版本，纪要据此生成；实时转写保留为 v1。精转失败或录音缺失时回退到实时转写生成纪要 |
+| 重新生成纪要 | `/regenerate` 只使用最新版本的转写，不再混合多个版本 |
+
+精转过程推送与手动重转写相同的 `retranscribe_stage` / `retranscribe_done` 事件，详情页据此显示「正在用完整录音精转」横幅。

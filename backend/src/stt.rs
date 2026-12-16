@@ -22,6 +22,11 @@ pub struct FileSegment {
 pub trait Transcriber: Send + Sync {
     async fn reload_config(&self);
     async fn transcribe_with_validation(&self, audio: &[u8]) -> Option<String>;
+    /// Like `transcribe_with_validation`, passing preceding transcript text as the Whisper `prompt`.
+    async fn transcribe_with_prompt(&self, audio: &[u8], prompt: Option<&str>) -> Option<String> {
+        let _ = prompt;
+        self.transcribe_with_validation(audio).await
+    }
     async fn transcribe_file(&self, path: &Path) -> Result<Vec<FileSegment>>;
     fn call_count(&self) -> u64;
     fn estimated_cost(&self) -> f64;
@@ -79,20 +84,43 @@ impl SttEngine {
     }
 
     pub async fn transcribe(&self, audio: &[u8]) -> Option<String> {
+        self.transcribe_prompted(audio, None).await
+    }
+
+    /// Transcribe with an optional `prompt`; if the provider rejects the request, retry once without it.
+    pub async fn transcribe_prompted(&self, audio: &[u8], prompt: Option<&str>) -> Option<String> {
+        let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
+        match self.request(audio, prompt).await {
+            Ok(text) => text,
+            Err(status) if prompt.is_some() && (400..500).contains(&status) => {
+                tracing::warn!("STT rejected request with prompt ({}), retrying without prompt", status);
+                self.request(audio, None).await.unwrap_or(None)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// `Err(status)` for non-200 HTTP responses; `Ok(None)` for other failures or empty text.
+    async fn request(&self, audio: &[u8], prompt: Option<&str>) -> Result<Option<String>, u16> {
         self.ensure_config().await;
         let cfg = self.cfg();
         if cfg.api_key.is_empty() {
             tracing::error!("No API key configured for STT");
-            return None;
+            return Ok(None);
         }
         if audio.len() < 1600 {
-            return None;
+            return Ok(None);
         }
         let wav_bytes = wav::encode_wav_pcm16(audio, 16000);
-        let part = reqwest::multipart::Part::bytes(wav_bytes).file_name("audio.wav").mime_str("audio/wav").ok()?;
+        let Ok(part) = reqwest::multipart::Part::bytes(wav_bytes).file_name("audio.wav").mime_str("audio/wav") else {
+            return Ok(None);
+        };
         let mut form = reqwest::multipart::Form::new().text("model", cfg.model.clone()).part("file", part);
         if !cfg.language.is_empty() && cfg.language != "auto" {
             form = form.text("language", cfg.language.clone());
+        }
+        if let Some(p) = prompt {
+            form = form.text("prompt", p.to_string());
         }
         let resp = self
             .http
@@ -113,7 +141,7 @@ impl SttEngine {
                     Ok(v) => {
                         let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
                         if !text.is_empty() {
-                            return Some(text);
+                            return Ok(Some(text));
                         }
                     }
                     Err(e) => tracing::error!("STT error: {}", e),
@@ -123,10 +151,11 @@ impl SttEngine {
                 let status = r.status().as_u16();
                 let body = r.text().await.unwrap_or_default();
                 tracing::error!("STT API error: {} - {}", status, body);
+                return Err(status);
             }
             Err(e) => tracing::error!("STT error: {}", e),
         }
-        None
+        Ok(None)
     }
 
     async fn transcribe_whole(&self, audio: &[u8], bytes_per_sec: usize) -> Vec<FileSegment> {
@@ -186,6 +215,11 @@ impl Transcriber for SttEngine {
 
     async fn transcribe_with_validation(&self, audio: &[u8]) -> Option<String> {
         let text = self.transcribe(audio).await?;
+        validate_transcript(&text, audio.len())
+    }
+
+    async fn transcribe_with_prompt(&self, audio: &[u8], prompt: Option<&str>) -> Option<String> {
+        let text = self.transcribe_prompted(audio, prompt).await?;
         validate_transcript(&text, audio.len())
     }
 
@@ -302,6 +336,45 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local STT stub that rejects requests carrying a `prompt` field with HTTP 400.
+    #[tokio::test]
+    async fn prompt_is_sent_and_dropped_when_provider_rejects_it() {
+        use axum::response::IntoResponse;
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<bool>::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().route(
+            "/audio/transcriptions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let log = log.clone();
+                async move {
+                    let has_prompt = String::from_utf8_lossy(&body).contains("name=\"prompt\"");
+                    log.lock().unwrap().push(has_prompt);
+                    if has_prompt {
+                        (axum::http::StatusCode::BAD_REQUEST, "prompt not supported").into_response()
+                    } else {
+                        axum::Json(serde_json::json!({"text": "你好"})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = Db::open_in_memory().unwrap();
+        db.execute("INSERT INTO settings (key, value) VALUES ('stt_api_key', 'k')", []).unwrap();
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES ('stt_api_base_url', ?1)",
+            [format!("http://127.0.0.1:{port}")],
+        )
+        .unwrap();
+        let engine = SttEngine::new(db);
+        engine.reload_config().await;
+        let text = engine.transcribe_prompted(&vec![0u8; 32000], Some("上一段的文字")).await;
+        assert_eq!(text.as_deref(), Some("你好"));
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+    }
 
     #[test]
     fn rejects_punctuation_only() {
