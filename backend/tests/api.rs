@@ -18,6 +18,7 @@ use memo_backend::config::RecordingConfig;
 use memo_backend::db::Db;
 use memo_backend::diarization::embedding::Embedder;
 use memo_backend::diarization::speaker::SpeakerDiarizer;
+use memo_backend::llm::prompts::DetailLevel;
 use memo_backend::llm::summarizer::{Minutes, Summarize};
 use memo_backend::pipeline;
 use memo_backend::state::{AppState, Shared};
@@ -150,13 +151,21 @@ struct FakeSummarizer {
     fail: Option<String>,
     title: Option<String>,
     seen: Mutex<Vec<String>>,
+    levels: Mutex<Vec<DetailLevel>>,
+    /// When set, `summarize` waits for a notification (lets tests observe in-progress task state).
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 #[async_trait]
 impl Summarize for FakeSummarizer {
     async fn reload_config(&self) {}
-    async fn summarize(&self, t: &str) -> Result<Minutes> {
+    async fn summarize(&self, t: &str, level: DetailLevel) -> Result<Minutes> {
         self.seen.lock().unwrap().push(t.to_string());
+        self.levels.lock().unwrap().push(level);
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if let Some(msg) = &self.fail {
             anyhow::bail!("{msg}");
         }
@@ -165,6 +174,10 @@ impl Summarize for FakeSummarizer {
             key_points: json!(["要点1", "要点2"]),
             action_items: json!([]),
             next_steps: String::new(),
+            topics: json!([{"title": "议题", "background": "b", "discussion": "d", "conclusion": "c"}]),
+            decisions: json!(["决定"]),
+            key_figures: json!([]),
+            open_questions: json!(["问题"]),
             raw_response: String::new(),
         })
     }
@@ -241,7 +254,13 @@ fn harness_with(vad: ScriptedVad, summarizer: FakeSummarizer, stt: FakeStt) -> H
 fn harness() -> Harness {
     harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: None, title: Some("自动标题".into()), seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: Some("自动标题".into()),
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     )
 }
@@ -407,7 +426,13 @@ async fn settings_roundtrip_and_partial_update() {
 async fn engine_status_reports_degradation() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: true },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     let (_, body) = call(&h.state, "GET", "/api/system/engine-status", None).await;
@@ -443,7 +468,13 @@ async fn long_pause_triggers_segmentation() {
     states.extend(std::iter::repeat_n(VadState::Speech, 10));
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 55);
@@ -472,7 +503,13 @@ async fn segment_under_min_length_waits_for_long_pause() {
     states.extend(std::iter::repeat_n(VadState::Speech, 40));
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 95);
@@ -510,7 +547,13 @@ async fn short_fragment_is_merged_into_next_segment() {
     states.extend(std::iter::repeat_n(VadState::Silence, 10));
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 70);
@@ -558,7 +601,13 @@ async fn fixed_strategy_chunks_by_duration() {
 async fn vad_degraded_falls_back_to_fixed() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::from([VadState::Silence]), degraded: true },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 40);
@@ -580,7 +629,13 @@ async fn short_segment_kept_and_flushed_with_remaining_buffer() {
     states.extend(std::iter::repeat_n(VadState::Speech, 30)); // remains buffered at stop
     let h = harness_with(
         ScriptedVad { states, degraded: false },
-        FakeSummarizer { fail: None, title: Some("t".into()), seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: Some("t".into()),
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 47);
@@ -663,7 +718,13 @@ async fn regenerate_without_transcript_returns_404() {
 async fn generate_minutes_failure_persists_error_and_pushes_ws() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: Some("LLM API error 401: bad key".into()), title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: Some("LLM API error 401: bad key".into()),
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     add_meeting(&h.state.db, "g1", "processing");
@@ -723,7 +784,13 @@ async fn retranscribe_stores_new_version_and_pushes_stages() {
     };
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         stt,
     );
     add_meeting(&h.state.db, "rt", "done");
@@ -768,7 +835,13 @@ async fn live_recording_auto_retranscribes_into_default_version() {
     };
     let h = harness_with(
         ScriptedVad { states: VecDeque::new(), degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         stt,
     );
     let wav = write_recording("lr1");
@@ -821,7 +894,13 @@ async fn live_recording_falls_back_to_live_transcript_when_refine_fails() {
 async fn live_recording_without_text_ends_done() {
     let h = harness_with(
         ScriptedVad { states: VecDeque::from([VadState::Silence]), degraded: false },
-        FakeSummarizer { fail: None, title: None, seen: Default::default() },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
         FakeStt::default(),
     );
     feed(&h, 10);
@@ -843,6 +922,200 @@ async fn regenerate_uses_latest_transcript_version() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(h.summarizer.seen.lock().unwrap().clone(), vec!["[Speaker A]: refined".to_string()]);
+}
+
+async fn wait_for<F: Fn() -> bool>(cond: F) {
+    for _ in 0..100 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition never met");
+}
+
+fn gated(h: &Harness) -> Arc<tokio::sync::Notify> {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *h.summarizer.gate.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
+async fn meeting_status(h: &Harness, id: &str) -> Value {
+    call(&h.state, "GET", &format!("/api/meetings/{id}"), None).await.1
+}
+
+fn add_segment(db: &Db, id: &str) {
+    db.execute(
+        "INSERT INTO transcript_segments (meeting_id, speaker, start_time, end_time, text) VALUES (?1, 'Speaker A', 0, 1, 'hi')",
+        [id],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn regenerate_exposes_task_until_done() {
+    let h = harness();
+    add_meeting(&h.state.db, "t1", "done");
+    add_segment(&h.state.db, "t1");
+    let gate = gated(&h);
+    call(&h.state, "POST", "/api/meetings/t1/regenerate", None).await;
+    wait_for(|| !h.summarizer.levels.lock().unwrap().is_empty()).await;
+    let body = meeting_status(&h, "t1").await;
+    assert_eq!(body["task"]["kind"], "regenerate");
+    assert_eq!(body["task"]["stage"], "minutes");
+    assert!(body["task"]["started_at"].as_str().unwrap().contains('T'));
+    gate.notify_one();
+    wait_for(|| h.state.task("t1").is_none()).await;
+    assert_eq!(meeting_status(&h, "t1").await["meeting"]["status"], "done");
+}
+
+#[tokio::test]
+async fn failed_regenerate_clears_task() {
+    let h = harness_with(
+        ScriptedVad { states: VecDeque::new(), degraded: false },
+        FakeSummarizer {
+            fail: Some("boom".into()),
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
+        FakeStt::default(),
+    );
+    add_meeting(&h.state.db, "t2", "done");
+    add_segment(&h.state.db, "t2");
+    call(&h.state, "POST", "/api/meetings/t2/regenerate", None).await;
+    wait_for(|| h.state.task("t2").is_none() && !h.summarizer.levels.lock().unwrap().is_empty()).await;
+    let body = meeting_status(&h, "t2").await;
+    assert_eq!(body["meeting"]["status"], "error");
+    assert!(body["task"].is_null());
+}
+
+#[tokio::test]
+async fn retranscribe_task_reports_kind_stage_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("t3.wav");
+    let mut w = memo_backend::wav::WavWriter::create(&wav, 16000).unwrap();
+    w.write_pcm(&chunk(1.0)).unwrap();
+    w.finalize().unwrap();
+    let stt = FakeStt {
+        file_segments: vec![FileSegment { start_time: 0.0, end_time: 1.0, text: "x".into() }],
+        ..Default::default()
+    };
+    let h = harness_with(
+        ScriptedVad { states: VecDeque::new(), degraded: false },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
+        stt,
+    );
+    add_meeting(&h.state.db, "t3", "done");
+    h.state
+        .db
+        .execute("UPDATE meetings SET audio_path = ?1 WHERE id='t3'", [wav.to_string_lossy().to_string()])
+        .unwrap();
+    add_segment(&h.state.db, "t3");
+    let gate = gated(&h);
+    call(&h.state, "POST", "/api/meetings/t3/retranscribe", None).await;
+    wait_for(|| !h.summarizer.levels.lock().unwrap().is_empty()).await;
+    let task = meeting_status(&h, "t3").await["task"].clone();
+    assert_eq!(task["kind"], "retranscribe");
+    assert_eq!(task["stage"], "minutes");
+    assert_eq!(task["version"], 2);
+    gate.notify_one();
+    wait_for(|| h.state.task("t3").is_none()).await;
+}
+
+#[tokio::test]
+async fn live_refine_task_visible_while_minutes_generate() {
+    let stt = FakeStt {
+        file_segments: vec![FileSegment { start_time: 0.0, end_time: 1.0, text: "精转".into() }],
+        ..Default::default()
+    };
+    let h = harness_with(
+        ScriptedVad { states: VecDeque::new(), degraded: false },
+        FakeSummarizer {
+            fail: None,
+            title: None,
+            seen: Default::default(),
+            levels: Default::default(),
+            gate: Default::default(),
+        },
+        stt,
+    );
+    write_recording("t4");
+    let gate = gated(&h);
+    feed(&h, 30);
+    add_meeting(&h.state.db, "t4", "recording");
+    h.state.active_configs.lock().unwrap().insert(
+        "t4".into(),
+        RecordingConfig { segmentation_strategy: "fixed".into(), fixed_chunk_duration: 2.0, ..Default::default() },
+    );
+    let run = tokio::spawn(pipeline::process_audio_pipeline(h.state.clone(), "t4".into()));
+    wait_for(|| !h.summarizer.levels.lock().unwrap().is_empty()).await;
+    let task = meeting_status(&h, "t4").await["task"].clone();
+    assert_eq!(task["kind"], "live_refine");
+    assert_eq!(task["version"], 2);
+    gate.notify_one();
+    run.await.unwrap();
+    assert!(h.state.task("t4").is_none());
+}
+
+#[tokio::test]
+async fn regenerate_detail_level_override_applies_to_one_run() {
+    let h = harness();
+    add_meeting(&h.state.db, "t5", "done");
+    add_segment(&h.state.db, "t5");
+    let (status, body) =
+        call(&h.state, "POST", "/api/meetings/t5/regenerate", Some(json!({"detail_level": "bogus"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("detail_level"));
+
+    let (_, body) =
+        call(&h.state, "POST", "/api/meetings/t5/regenerate", Some(json!({"detail_level": "concise"}))).await;
+    assert_eq!(body["detail_level"], "concise");
+    wait_for(|| h.state.task("t5").is_none() && h.summarizer.levels.lock().unwrap().len() == 1).await;
+    // global setting untouched → next run uses the default (detailed)
+    assert!(!h.state.db.settings_str().unwrap().contains_key("llm_minutes_detail"));
+    call(&h.state, "POST", "/api/meetings/t5/regenerate", None).await;
+    wait_for(|| h.state.task("t5").is_none() && h.summarizer.levels.lock().unwrap().len() == 2).await;
+    h.state.db.execute("INSERT INTO settings (key, value) VALUES ('llm_minutes_detail', 'standard')", []).unwrap();
+    call(&h.state, "POST", "/api/meetings/t5/regenerate", None).await;
+    wait_for(|| h.state.task("t5").is_none() && h.summarizer.levels.lock().unwrap().len() == 3).await;
+    assert_eq!(
+        *h.summarizer.levels.lock().unwrap(),
+        vec![DetailLevel::Concise, DetailLevel::Detailed, DetailLevel::Standard]
+    );
+    let minutes = meeting_status(&h, "t5").await["minutes"].clone();
+    assert_eq!(minutes["detail_level"], "standard");
+    assert_eq!(minutes["topics"][0]["title"], "议题");
+    assert_eq!(minutes["decisions"], json!(["决定"]));
+    assert_eq!(minutes["key_figures"], json!([]));
+    assert_eq!(minutes["open_questions"], json!(["问题"]));
+}
+
+#[tokio::test]
+async fn legacy_minutes_row_returns_empty_detailed_sections() {
+    let h = harness();
+    add_meeting(&h.state.db, "t6", "done");
+    h.state
+        .db
+        .execute(
+            "INSERT INTO minutes (meeting_id, summary, key_points, action_items, next_steps) VALUES ('t6', 's', '[\"a\"]', '[]', 'n')",
+            [],
+        )
+        .unwrap();
+    let minutes = meeting_status(&h, "t6").await["minutes"].clone();
+    assert_eq!(minutes["key_points"], json!(["a"]));
+    for k in ["topics", "decisions", "key_figures", "open_questions"] {
+        assert_eq!(minutes[k], json!([]), "{k}");
+    }
+    assert!(minutes["detail_level"].is_null());
+    assert!(meeting_status(&h, "t6").await["task"].is_null());
 }
 
 #[tokio::test]

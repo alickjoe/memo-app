@@ -188,6 +188,21 @@ describe('Settings Page', () => {
     expect(await screen.findByText('common.saved')).toBeInTheDocument()
   })
 
+  it('saves the minutes detail level (default detailed)', async () => {
+    renderSettings()
+    await screen.findByDisplayValue('whisper-large-v3')
+    const select = screen.getByLabelText('settings.minutesDetail') as HTMLSelectElement
+    expect(select.value).toBe('detailed')
+    fireEvent.change(select, { target: { value: 'concise' } })
+    fireEvent.click(screen.getByText('common.save'))
+    await waitFor(() => {
+      const putCall = vi.mocked(global.fetch).mock.calls.find(
+        ([input, init]) => typeof input === 'string' && input.endsWith('/api/settings') && init?.method === 'PUT',
+      )
+      expect(JSON.parse((putCall![1] as RequestInit).body as string).llm_minutes_detail).toBe('concise')
+    })
+  })
+
   it('syncs llm output language when ui language changes', async () => {
     renderSettings()
     await screen.findByText('settings.uiLanguageDescription')

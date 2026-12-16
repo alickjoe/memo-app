@@ -15,6 +15,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::config::{DiarizationConfig, RecordingConfig};
 use crate::db::{as_i64, now_iso, py_str, recordings_dir};
+use crate::llm::prompts::DetailLevel;
 use crate::pipeline;
 use crate::state::Shared;
 
@@ -210,7 +211,7 @@ async fn get_meeting(State(s): State<Shared>, Path(id): Path<String>) -> Respons
         });
         let minutes = db
             .query_one(
-                "SELECT summary, key_points, action_items, next_steps, language FROM minutes WHERE meeting_id = ?1",
+                "SELECT summary, key_points, action_items, next_steps, language, topics, decisions, key_figures, open_questions, detail_level FROM minutes WHERE meeting_id = ?1",
                 [&id],
             )?
             .map(|m| {
@@ -220,6 +221,11 @@ async fn get_meeting(State(s): State<Shared>, Path(id): Path<String>) -> Respons
                     "action_items": parse_json_list(&m[2]),
                     "next_steps": if m[3].is_null() { json!("") } else { m[3].clone() },
                     "language": m[4],
+                    "topics": parse_json_list(&m[5]),
+                    "decisions": parse_json_list(&m[6]),
+                    "key_figures": parse_json_list(&m[7]),
+                    "open_questions": parse_json_list(&m[8]),
+                    "detail_level": m[9],
                 })
             });
         let transcripts: Vec<Value> = db
@@ -238,9 +244,10 @@ async fn get_meeting(State(s): State<Shared>, Path(id): Path<String>) -> Respons
             .into_iter()
             .map(|v| as_i64(&v[0]).filter(|v| *v != 0).unwrap_or(1))
             .collect();
-        Ok(Some(
-            json!({"meeting": meeting, "minutes": minutes, "transcripts": transcripts, "transcript_versions": versions}),
-        ))
+        Ok(Some(json!({
+            "meeting": meeting, "minutes": minutes, "transcripts": transcripts, "transcript_versions": versions,
+            "task": s.task(&id),
+        })))
     })();
     match result {
         Ok(Some(v)) => Json(v).into_response(),
@@ -285,15 +292,26 @@ async fn update_meeting(State(s): State<Shared>, Path(id): Path<String>, body: B
     }
 }
 
-async fn regenerate_minutes(State(s): State<Shared>, Path(id): Path<String>) -> Response {
+async fn regenerate_minutes(State(s): State<Shared>, Path(id): Path<String>, body: Bytes) -> Response {
+    let level = match body_json(&body).get("detail_level") {
+        None | Some(Value::Null) => pipeline::configured_detail_level(&s),
+        Some(v) => match v.as_str().and_then(DetailLevel::parse) {
+            Some(l) => l,
+            None => return err(StatusCode::BAD_REQUEST, format!("Invalid detail_level: {v}")),
+        },
+    };
     let transcript = s.db.transcript_text(&id, s.db.latest_transcript_version(&id)).unwrap_or_default();
     if transcript.is_empty() {
         return err(StatusCode::NOT_FOUND, "No transcript found");
     }
     let _ = s.db.execute("UPDATE meetings SET status = 'processing', error_message = NULL WHERE id = ?1", [&id]);
+    let task = s.begin_task(&id, "regenerate", None);
     let st = s.clone();
-    tokio::spawn(async move { pipeline::generate_minutes(&st, &id, &transcript).await });
-    Json(json!({"status": "regenerating"})).into_response()
+    tokio::spawn(async move {
+        let _task = task;
+        pipeline::generate_minutes_with(&st, &id, &transcript, level).await
+    });
+    Json(json!({"status": "regenerating", "detail_level": level.as_str()})).into_response()
 }
 
 async fn retranscribe_meeting(State(s): State<Shared>, Path(id): Path<String>) -> Response {
@@ -339,9 +357,11 @@ async fn retranscribe_meeting(State(s): State<Shared>, Path(id): Path<String>) -
     let version = s.db.latest_transcript_version(&id).unwrap_or(0) + 1;
     let _ = s.db.execute("UPDATE meetings SET status = ?1 WHERE id = ?2", ["processing", &id]);
 
+    let task = s.begin_task(&id, "retranscribe", Some(version));
     let st = s.clone();
     let mid = id.clone();
     tokio::spawn(async move {
+        let _task = task;
         let handle = tokio::spawn(pipeline::do_retranscribe(st.clone(), mid.clone(), audio_path, version));
         match handle.await {
             Ok(()) => tracing::info!("Retranscribe task completed: meeting={} version={}", mid, version),
@@ -370,7 +390,12 @@ async fn import_audio(State(s): State<Shared>, body: Bytes) -> Response {
     ) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    tokio::spawn(pipeline::process_imported_audio(s.clone(), meeting_id.clone(), path));
+    let task = s.begin_task(&meeting_id, "import", None);
+    let (st, mid) = (s.clone(), meeting_id.clone());
+    tokio::spawn(async move {
+        let _task = task;
+        pipeline::process_imported_audio(st, mid, path).await
+    });
     Json(json!({"meeting_id": meeting_id, "status": "processing"})).into_response()
 }
 

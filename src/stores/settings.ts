@@ -11,6 +11,7 @@ interface AppSettings {
   llm_api_key: string
   llm_api_base_url: string
   llm_output_language: string
+  llm_minutes_detail: string
   audio_input_device: string
   audio_output_device: string
   ui_language: string
@@ -43,6 +44,7 @@ const defaultSettings: AppSettings = {
   llm_api_key: '',
   llm_api_base_url: 'https://api.openai.com/v1',
   llm_output_language: 'en',
+  llm_minutes_detail: 'detailed',
   audio_input_device: '',
   audio_output_device: '',
   ui_language: 'en',

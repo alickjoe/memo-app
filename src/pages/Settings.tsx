@@ -17,6 +17,7 @@ export default function Settings() {
     llm_api_key: '',
     llm_api_base_url: 'https://api.openai.com/v1',
     llm_output_language: 'en',
+    llm_minutes_detail: 'detailed',
     audio_input_device: '',
     audio_output_device: '',
     ui_language: 'en',
@@ -227,6 +228,20 @@ export default function Settings() {
                 <option value="en">{t('common.english')}</option>
               </select>
               <p className="text-xs text-gray-400 mt-1">{t('settings.llmOutputLanguageHint')}</p>
+            </div>
+            <div>
+              <label htmlFor="minutes-detail" className="block text-sm text-gray-500 mb-1">{t('settings.minutesDetail')}</label>
+              <select
+                id="minutes-detail"
+                value={settings.llm_minutes_detail || 'detailed'}
+                onChange={(e) => setSettings({ ...settings, llm_minutes_detail: e.target.value })}
+                className="w-full px-3 py-2 border border-gray-200 rounded-md text-sm focus:outline-none focus:border-primary-400"
+              >
+                <option value="concise">{t('settings.minutesDetailConcise')}</option>
+                <option value="standard">{t('settings.minutesDetailStandard')}</option>
+                <option value="detailed">{t('settings.minutesDetailDetailed')}</option>
+              </select>
+              <p className="text-xs text-gray-400 mt-1">{t('settings.minutesDetailHint')}</p>
             </div>
           </div>
         </section>

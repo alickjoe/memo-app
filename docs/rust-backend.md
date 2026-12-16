@@ -65,7 +65,7 @@ v2 起，Memo 后端由 Python（FastAPI + PyTorch）迁移为 Rust（axum + ONN
 | GET | `/api/audio/devices` · POST `/api/audio/scan-devices` · GET `/api/audio/signal-status` | 设备列表 / 信号扫描 / 实时 RMS |
 | POST | `/api/record/start` · `stop` · `pause` · `resume` · `switch-device` | 录制控制 |
 | GET/PUT/DELETE | `/api/meetings`、`/api/meetings/{id}` | 会议列表、详情、改标题、删除 |
-| POST | `/api/meetings/{id}/regenerate`、`/retranscribe` | 重新生成纪要 / 重新转写 |
+| POST | `/api/meetings/{id}/regenerate`、`/retranscribe` | 重新生成纪要（可选请求体 `{"detail_level": "concise" \| "standard" \| "detailed"}`，只对本次生效）/ 重新转写 |
 | POST | `/api/import/audio` | 导入 WAV |
 | GET/PUT | `/api/settings` | 设置读写（值按 Python `str()` 规则存储，如 `True`、`15.0`） |
 | GET | `/api/system/engine-status` | **新增**：`vad_engine`（silero/energy）、`vad_error`、`diarization_available`、`diarization_error`、`diarization_enabled` |
@@ -95,7 +95,7 @@ cargo test
 ```
 
 - 单元测试覆盖：STT 校验与分句、LLM 解析/抢救/分段重试/降级、VAD 滞回、mel 与声纹嵌入对齐 Python 基准、在线聚类、AHC、重聚类落库、WAV 读写、设备回退与切换通知、配置加载。
-- `tests/api.rs` 集成测试覆盖：录制 API、设置读写、引擎状态、八种分段场景（含短段合并与最短段长）、WebSocket 消息格式、任务失败反馈、启动看门狗、重转写版本与阶段事件、录音结束自动精转与失败回退、会议增删改。
+- `tests/api.rs` 集成测试覆盖：录制 API、设置读写、引擎状态、八种分段场景（含短段合并与最短段长）、WebSocket 消息格式、任务失败反馈、启动看门狗、重转写版本与阶段事件、录音结束自动精转与失败回退、后台任务状态（`task` 字段）、纪要档位与新板块、会议增删改。
 - Windows 专属的 WASAPI 代码由 Build & Release workflow 在 `windows-latest` 上执行 clippy 与 `cargo test`。
 
 ## 8. 开发提示
@@ -118,3 +118,11 @@ v2.0 的实时 VAD 分段在停顿阈值较短时（如 `silence_frames=3`、`ha
 | 重新生成纪要 | `/regenerate` 只使用最新版本的转写，不再混合多个版本 |
 
 精转过程推送与手动重转写相同的 `retranscribe_stage` / `retranscribe_done` 事件，详情页据此显示「正在用完整录音精转」横幅。
+
+## 10. 任务状态与纪要详细程度（v2.2）
+
+详见 [spec-task-status-and-minutes-detail.md](./spec-task-status-and-minutes-detail.md)。要点：
+
+- `AppState.tasks`（内存）记录每场会议正在进行的后台任务；`GET /api/meetings/{id}` 返回 `task: {kind, stage, version, started_at}`（无任务为 `null`），详情页据此恢复横幅。
+- 设置键 `llm_minutes_detail`：`concise` / `standard` / `detailed`，缺省为 `detailed`。`minutes` 表新增 `topics`、`decisions`、`key_figures`、`open_questions`、`detail_level` 列（幂等迁移）。
+- 详细档输出预算 32000，没有可用内容时用 64000 重试一次；长文本分段不再设上限。

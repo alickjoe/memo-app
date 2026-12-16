@@ -99,6 +99,9 @@ impl Db {
         add_column_if_missing(&conn, "transcript_segments", "version", "INTEGER DEFAULT 1");
         add_column_if_missing(&conn, "meetings", "error_message", "TEXT");
         add_column_if_missing(&conn, "minutes", "language", "TEXT");
+        for column in ["topics", "decisions", "key_figures", "open_questions", "detail_level"] {
+            add_column_if_missing(&conn, "minutes", column, "TEXT");
+        }
         tracing::info!("Database tables initialized");
         Ok(())
     }

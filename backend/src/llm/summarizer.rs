@@ -1,5 +1,6 @@
 //! Meeting-minutes generation via an OpenAI-compatible chat completions API.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -9,18 +10,45 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::prompts;
+use super::prompts::{self, DetailLevel};
 use crate::db::Db;
 use crate::stt::{insecure_client, truncate_chars};
 
 /// Minutes output budget (v1.3.4: 2000 truncated long-meeting JSON).
 pub const MINUTES_MAX_TOKENS: u32 = 4000;
+/// Detailed minutes are 3-5x longer; reasoning models spent 11k-23k tokens on successful runs and sometimes
+/// loop past 32k (measured), so the first attempt gets 32k and one retry 64k (models allow far more).
+pub const DETAILED_MINUTES_MAX_TOKENS: u32 = 32000;
+/// One retry when a detailed answer came back with no usable content.
+pub const DETAILED_MINUTES_RETRY_MAX_TOKENS: u32 = 64000;
 /// Per-chunk summary budget (reasoning models burn 500 entirely, v1.3.5).
 pub const CHUNK_SUMMARY_MAX_TOKENS: u32 = 2000;
 /// Retry budget when a chunk exhausted its budget on reasoning (v1.3.6).
 pub const CHUNK_SUMMARY_RETRY_MAX_TOKENS: u32 = 4000;
+/// Detailed chunk notes (300-500 words) and their retry budget.
+pub const DETAILED_CHUNK_MAX_TOKENS: u32 = 3000;
+pub const DETAILED_CHUNK_RETRY_MAX_TOKENS: u32 = 6000;
 pub const TITLE_MAX_TOKENS: u32 = 2000;
+/// `max_tokens` steps tried when a provider rejects a larger value (gpt-4o-mini: 16384, DeepSeek: 8192).
+const FALLBACK_MAX_TOKENS: [u32; 3] = [16384, 8192, 4000];
 const LONG_TEXT_THRESHOLD: usize = 8000;
+
+pub fn minutes_budget(level: DetailLevel) -> u32 {
+    if level == DetailLevel::Detailed {
+        DETAILED_MINUTES_MAX_TOKENS
+    } else {
+        MINUTES_MAX_TOKENS
+    }
+}
+
+/// `(first attempt, retry)` budgets for one long-text chunk.
+pub fn chunk_budgets(level: DetailLevel) -> (u32, u32) {
+    if level == DetailLevel::Detailed {
+        (DETAILED_CHUNK_MAX_TOKENS, DETAILED_CHUNK_RETRY_MAX_TOKENS)
+    } else {
+        (CHUNK_SUMMARY_MAX_TOKENS, CHUNK_SUMMARY_RETRY_MAX_TOKENS)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Minutes {
@@ -28,13 +56,18 @@ pub struct Minutes {
     pub key_points: Value,
     pub action_items: Value,
     pub next_steps: String,
+    /// Detailed level only: `[{title, background, discussion, conclusion}]`.
+    pub topics: Value,
+    pub decisions: Value,
+    pub key_figures: Value,
+    pub open_questions: Value,
     pub raw_response: String,
 }
 
 #[async_trait]
 pub trait Summarize: Send + Sync {
     async fn reload_config(&self);
-    async fn summarize(&self, transcript: &str) -> Result<Minutes>;
+    async fn summarize(&self, transcript: &str, level: DetailLevel) -> Result<Minutes>;
     async fn generate_title(&self, summary: &str) -> Option<String>;
     fn output_language(&self) -> String;
     fn call_count(&self) -> u64;
@@ -105,6 +138,10 @@ pub struct LlmSummarizer {
     api: Box<dyn ChatApi>,
     config: Mutex<LlmConfig>,
     stats: Mutex<(u64, f64)>,
+    /// Set once the provider rejected the `reasoning` request field (cleared on config reload).
+    reasoning_unsupported: AtomicBool,
+    /// Largest `max_tokens` the provider accepted after rejecting a bigger one; 0 = none (cleared on reload).
+    max_tokens_cap: AtomicU32,
 }
 
 impl LlmSummarizer {
@@ -113,7 +150,14 @@ impl LlmSummarizer {
     }
 
     pub fn with_api(db: Option<Db>, api: Box<dyn ChatApi>, config: LlmConfig) -> Self {
-        Self { db, api, config: Mutex::new(config), stats: Mutex::new((0, 0.0)) }
+        Self {
+            db,
+            api,
+            config: Mutex::new(config),
+            stats: Mutex::new((0, 0.0)),
+            reasoning_unsupported: AtomicBool::new(false),
+            max_tokens_cap: AtomicU32::new(0),
+        }
     }
 
     fn cfg(&self) -> LlmConfig {
@@ -131,27 +175,102 @@ impl LlmSummarizer {
     }
 
     async fn post_chat(&self, messages: Value, max_tokens: u32, timeout: u64) -> Result<(u16, String)> {
+        self.post_chat_with(messages, max_tokens, timeout, false).await
+    }
+
+    /// `low_reasoning` adds OpenRouter's normalized `reasoning: {effort: "low"}`. A request rejected with a 4xx
+    /// (other than auth / not-found / rate-limit) is resent without `reasoning`, then with smaller `max_tokens`
+    /// (providers cap output, e.g. gpt-4o-mini 16384, DeepSeek 8192); what worked is remembered until reload.
+    async fn post_chat_with(
+        &self,
+        messages: Value,
+        max_tokens: u32,
+        timeout: u64,
+        low_reasoning: bool,
+    ) -> Result<(u16, String)> {
         let cfg = self.cfg();
-        let body = json!({
-            "model": cfg.model,
-            "messages": messages,
-            "temperature": 0.3,
-            "max_tokens": max_tokens,
-        });
-        self.api
-            .post(&format!("{}/chat/completions", cfg.base_url), &cfg.api_key, body, Duration::from_secs(timeout))
-            .await
+        let url = format!("{}/chat/completions", cfg.base_url);
+        let timeout = Duration::from_secs(timeout);
+        let cap = self.max_tokens_cap.load(Ordering::SeqCst);
+        let mut budget = if cap > 0 { max_tokens.min(cap) } else { max_tokens };
+        let mut reasoning = low_reasoning && !self.reasoning_unsupported.load(Ordering::SeqCst);
+        let (mut dropped_reasoning, mut lowered_budget) = (false, false);
+        loop {
+            let mut body = json!({
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": 0.3,
+                "max_tokens": budget,
+            });
+            if reasoning {
+                body["reasoning"] = json!({"effort": "low"});
+            }
+            let (status, text) = self.api.post(&url, &cfg.api_key, body, timeout).await?;
+            let rejected = (400..500).contains(&status) && !matches!(status, 401 | 403 | 404 | 429);
+            if !rejected {
+                if status == 200 {
+                    if dropped_reasoning {
+                        self.reasoning_unsupported.store(true, Ordering::SeqCst);
+                    }
+                    if lowered_budget {
+                        self.max_tokens_cap.store(budget, Ordering::SeqCst);
+                    }
+                }
+                return Ok((status, text));
+            }
+            if reasoning {
+                tracing::warn!("LLM rejected the request ({}), retrying without reasoning effort", status);
+                (reasoning, dropped_reasoning) = (false, true);
+                continue;
+            }
+            if let Some(next) = FALLBACK_MAX_TOKENS.into_iter().find(|b| *b < budget) {
+                tracing::warn!("LLM rejected the request ({}), retrying with max_tokens={}", status, next);
+                (budget, lowered_budget) = (next, true);
+                continue;
+            }
+            return Ok((status, text));
+        }
     }
 
     /// Full minutes call (system + user prompt), parsed into `Minutes`.
-    pub async fn call_llm(&self, text: &str) -> Result<Minutes> {
+    pub async fn call_llm(&self, text: &str, level: DetailLevel) -> Result<Minutes> {
+        let (result, truncated) = self.call_llm_once(text, level, minutes_budget(level)).await;
+        // Reasoning usage varies widely between runs: retry a detailed answer that was cut off before any
+        // usable JSON. A truncated-but-salvaged answer is kept (topics come last, so only trailing topics are lost).
+        if level != DetailLevel::Detailed || !truncated || result.is_ok() {
+            return result;
+        }
+        tracing::warn!(
+            "Detailed minutes hit max_tokens={} without usable content; retrying at max_tokens={}",
+            DETAILED_MINUTES_MAX_TOKENS,
+            DETAILED_MINUTES_RETRY_MAX_TOKENS
+        );
+        self.call_llm_once(text, level, DETAILED_MINUTES_RETRY_MAX_TOKENS).await.0
+    }
+
+    /// One minutes call; the flag is true when the output was cut by `max_tokens` (finish_reason=length).
+    async fn call_llm_once(&self, text: &str, level: DetailLevel, max_tokens: u32) -> (Result<Minutes>, bool) {
+        let mut truncated = false;
+        let result = self.request_minutes(text, level, max_tokens, &mut truncated).await;
+        (result, truncated)
+    }
+
+    async fn request_minutes(
+        &self,
+        text: &str,
+        level: DetailLevel,
+        max_tokens: u32,
+        truncated: &mut bool,
+    ) -> Result<Minutes> {
         let en = self.is_en();
-        let system = if en { prompts::EN_SYSTEM_PROMPT } else { prompts::DEFAULT_SYSTEM_PROMPT };
         let messages = json!([
-            {"role": "system", "content": system},
+            {"role": "system", "content": prompts::system_prompt(level, en)},
             {"role": "user", "content": prompts::user_prompt(text, en)},
         ]);
-        let (status, body) = self.post_chat(messages, MINUTES_MAX_TOKENS, 120).await?;
+        // Larger budgets take longer to stream back: ~1 s per 100 tokens, at least the old 120 s
+        let timeout = u64::from(max_tokens / 100).max(120);
+        let low_reasoning = level == DetailLevel::Detailed;
+        let (status, body) = self.post_chat_with(messages, max_tokens, timeout, low_reasoning).await?;
         if status != 200 {
             tracing::error!("LLM API error: {} - {}", status, truncate_chars(&body, 300));
             bail!("LLM API error {}: {}", status, truncate_chars(&body, 200));
@@ -162,19 +281,29 @@ impl LlmSummarizer {
             anyhow!("LLM returned unexpected response structure: {}", truncate_chars(&data.to_string(), 200))
         })?;
         let content = choice.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()).unwrap_or("");
-        if content.is_empty() {
-            bail!("LLM returned empty content");
-        }
-        if choice.get("finish_reason").and_then(|f| f.as_str()) == Some("length") {
-            tracing::warn!(
-                "LLM minutes output hit max_tokens={} (finish_reason=length), salvaging partial JSON",
-                MINUTES_MAX_TOKENS
-            );
-        }
+        let finish = choice.get("finish_reason").and_then(|f| f.as_str());
+        *truncated = finish == Some("length");
         if let Some(usage) = data.get("usage").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
             let p = usage.get("prompt_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let c = usage.get("completion_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            tracing::info!(
+                "LLM minutes ({}): prompt_tokens={} completion_tokens={} content_chars={} finish_reason={:?}",
+                level.as_str(),
+                p,
+                c,
+                content.chars().count(),
+                finish
+            );
             self.stats.lock().unwrap().1 += p * 0.15 / 1_000_000.0 + c * 0.60 / 1_000_000.0;
+        }
+        if content.is_empty() {
+            bail!("LLM returned empty content (finish_reason={})", finish.unwrap_or("none"));
+        }
+        if *truncated {
+            tracing::warn!(
+                "LLM minutes output hit max_tokens={} (finish_reason=length), salvaging partial JSON",
+                max_tokens
+            );
         }
         parse_response(content)
     }
@@ -216,24 +345,26 @@ impl LlmSummarizer {
         (None, Some(ChunkFailure::Empty))
     }
 
-    async fn summarize_long_text(&self, text: &str) -> Result<Minutes> {
-        let chunks = split_chunks(text, 6000, 8);
+    async fn summarize_long_text(&self, text: &str, level: DetailLevel) -> Result<Minutes> {
+        let chunks = split_chunks(text, 6000);
+        tracing::info!("Long transcript: {} chars in {} chunks", text.chars().count(), chunks.len());
         let en = self.is_en();
+        let (budget, retry_budget) = chunk_budgets(level);
         let mut summaries = vec![];
         let mut failed = 0;
         let mut consecutive = 0;
         for (i, chunk) in chunks.iter().enumerate() {
-            let prompt = prompts::chunk_prompt(chunk, i + 1, chunks.len(), en);
-            let (mut result, mut failure) = self.call_llm_for_chunk(&prompt, CHUNK_SUMMARY_MAX_TOKENS).await;
+            let prompt = prompts::chunk_prompt(chunk, i + 1, chunks.len(), level, en);
+            let (mut result, mut failure) = self.call_llm_for_chunk(&prompt, budget).await;
             if result.is_none() && failure == Some(ChunkFailure::ReasoningBudget) {
                 tracing::warn!(
                     "Chunk {}/{} exhausted max_tokens={} on reasoning; retrying at max_tokens={}",
                     i + 1,
                     chunks.len(),
-                    CHUNK_SUMMARY_MAX_TOKENS,
-                    CHUNK_SUMMARY_RETRY_MAX_TOKENS
+                    budget,
+                    retry_budget
                 );
-                (result, failure) = self.call_llm_for_chunk(&prompt, CHUNK_SUMMARY_RETRY_MAX_TOKENS).await;
+                (result, failure) = self.call_llm_for_chunk(&prompt, retry_budget).await;
                 if result.is_some() {
                     tracing::info!("Chunk {}/{} recovered on retry", i + 1, chunks.len());
                 }
@@ -266,10 +397,10 @@ impl LlmSummarizer {
                 );
             }
             let combined = summaries.join("\n\n---\n\n");
-            return self.call_llm(&prompts::consolidate_prompt(&combined, en)).await;
+            return self.call_llm(&prompts::consolidate_prompt(&combined, level, en), level).await;
         }
         tracing::warn!("Falling back to single-pass generation on truncated transcript ({} chunks)", chunks.len());
-        self.call_llm(&truncate_for_single_call(text, 8000, 3000)).await
+        self.call_llm(&truncate_for_single_call(text, 8000, 3000), level).await
     }
 }
 
@@ -291,18 +422,21 @@ impl Summarize for LlmSummarizer {
             output_language: s.get("llm_output_language").cloned().unwrap_or_else(|| "en".into()),
         };
         *self.config.lock().unwrap() = cfg;
+        // Provider / model may have changed: forget what the previous one rejected
+        self.reasoning_unsupported.store(false, Ordering::SeqCst);
+        self.max_tokens_cap.store(0, Ordering::SeqCst);
     }
 
-    async fn summarize(&self, transcript: &str) -> Result<Minutes> {
+    async fn summarize(&self, transcript: &str, level: DetailLevel) -> Result<Minutes> {
         self.ensure_config().await;
         if self.cfg().api_key.is_empty() {
             tracing::error!("No API key configured for LLM");
             bail!("LLM API key not configured");
         }
         if transcript.chars().count() > LONG_TEXT_THRESHOLD {
-            return self.summarize_long_text(transcript).await;
+            return self.summarize_long_text(transcript, level).await;
         }
-        self.call_llm(transcript).await
+        self.call_llm(transcript, level).await
     }
 
     async fn generate_title(&self, summary: &str) -> Option<String> {
@@ -355,8 +489,8 @@ pub fn clean_title(content: &str) -> String {
     content.trim().trim_matches(|c| matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}')).trim().to_string()
 }
 
-/// Split on line boundaries (keeping line endings), hard-split oversize lines, cap chunk count.
-pub fn split_chunks(text: &str, chunk_size: usize, max_chunks: usize) -> Vec<String> {
+/// Split on line boundaries (keeping line endings) and hard-split oversize lines; the whole text is kept.
+pub fn split_chunks(text: &str, chunk_size: usize) -> Vec<String> {
     let mut chunks: Vec<String> = vec![];
     let mut current = String::new();
     let mut current_len = 0usize;
@@ -380,14 +514,6 @@ pub fn split_chunks(text: &str, chunk_size: usize, max_chunks: usize) -> Vec<Str
         } else {
             out.extend(chars.chunks(chunk_size).map(|c| c.iter().collect::<String>()));
         }
-    }
-    if out.len() > max_chunks {
-        tracing::warn!(
-            "Transcript too long: using first {} chunks, {} trailing chunks omitted",
-            max_chunks,
-            out.len() - max_chunks
-        );
-        out.truncate(max_chunks);
     }
     out
 }
@@ -481,6 +607,29 @@ fn list_field(data: &Value, key: &str) -> Value {
     }
 }
 
+/// Keep well-formed topics as `{title, background, discussion, conclusion}` strings; drop malformed entries.
+fn topics_field(data: &Value) -> Value {
+    let Some(items) = data.get("topics").and_then(Value::as_array) else {
+        return json!([]);
+    };
+    let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let topics: Vec<Value> = items
+        .iter()
+        .filter(|t| t.is_object())
+        .filter_map(|t| {
+            let topic = json!({
+                "title": text(t, "title"),
+                "background": text(t, "background"),
+                "discussion": text(t, "discussion"),
+                "conclusion": text(t, "conclusion"),
+            });
+            let has_body = ["background", "discussion", "conclusion"].iter().any(|k| !text(t, k).is_empty());
+            (!text(t, "title").is_empty() || has_body).then_some(topic)
+        })
+        .collect();
+    Value::Array(topics)
+}
+
 /// Parse LLM output into minutes; errors out instead of faking a summary.
 pub fn parse_response(content: &str) -> Result<Minutes> {
     if content.is_empty() {
@@ -512,6 +661,10 @@ pub fn parse_response(content: &str) -> Result<Minutes> {
                     key_points: list_field(&data, "key_points"),
                     action_items: list_field(&data, "action_items"),
                     next_steps: text_field(&data, "next_steps"),
+                    topics: topics_field(&data),
+                    decisions: list_field(&data, "decisions"),
+                    key_figures: list_field(&data, "key_figures"),
+                    open_questions: list_field(&data, "open_questions"),
                     raw_response: content.to_string(),
                 });
             }
@@ -587,15 +740,18 @@ mod tests {
     #[test]
     fn split_chunks_respects_line_boundaries() {
         let text = format!("{}\n{}\n", "a".repeat(4000), "b".repeat(4000));
-        let chunks = split_chunks(&text, 6000, 8);
+        let chunks = split_chunks(&text, 6000);
         assert_eq!(chunks.len(), 2);
         assert!(chunks[0].starts_with('a') && chunks[1].starts_with('b'));
     }
 
     #[test]
-    fn split_chunks_hard_splits_and_caps() {
-        assert_eq!(split_chunks(&"x".repeat(13000), 6000, 8).len(), 3);
-        assert_eq!(split_chunks(&"y\n".repeat(60000), 6000, 8).len(), 8);
+    fn split_chunks_hard_splits_and_keeps_everything() {
+        assert_eq!(split_chunks(&"x".repeat(13000), 6000).len(), 3);
+        let text = "y\n".repeat(60000);
+        let chunks = split_chunks(&text, 6000);
+        assert_eq!(chunks.len(), 20);
+        assert_eq!(chunks.concat(), text);
     }
 
     #[test]
@@ -612,12 +768,14 @@ mod tests {
     struct FakeChat {
         replies: std::sync::Mutex<VecDeque<(u16, Value)>>,
         budgets: Arc<std::sync::Mutex<Vec<u64>>>,
+        reasoning: Arc<std::sync::Mutex<Vec<bool>>>,
     }
 
     #[async_trait]
     impl ChatApi for FakeChat {
         async fn post(&self, _url: &str, _key: &str, body: Value, _t: Duration) -> Result<(u16, String)> {
             self.budgets.lock().unwrap().push(body["max_tokens"].as_u64().unwrap());
+            self.reasoning.lock().unwrap().push(body.get("reasoning").is_some());
             let (s, v) = self.replies.lock().unwrap().pop_front().expect("unexpected call");
             Ok((s, v.to_string()))
         }
@@ -627,11 +785,72 @@ mod tests {
         (200, json!({"choices": [{"message": {"content": content}, "finish_reason": finish}]}))
     }
 
-    fn summarizer(replies: Vec<(u16, Value)>) -> (LlmSummarizer, Arc<std::sync::Mutex<Vec<u64>>>) {
+    type Recorded<T> = Arc<std::sync::Mutex<Vec<T>>>;
+
+    fn summarizer_recording(replies: Vec<(u16, Value)>) -> (LlmSummarizer, Recorded<u64>, Recorded<bool>) {
         let budgets = Arc::new(std::sync::Mutex::new(vec![]));
-        let api = FakeChat { replies: std::sync::Mutex::new(replies.into()), budgets: budgets.clone() };
+        let reasoning = Arc::new(std::sync::Mutex::new(vec![]));
+        let api = FakeChat {
+            replies: std::sync::Mutex::new(replies.into()),
+            budgets: budgets.clone(),
+            reasoning: reasoning.clone(),
+        };
         let cfg = LlmConfig { api_key: "k".into(), ..LlmConfig::default() };
-        (LlmSummarizer::with_api(None, Box::new(api), cfg), budgets)
+        (LlmSummarizer::with_api(None, Box::new(api), cfg), budgets, reasoning)
+    }
+
+    fn summarizer(replies: Vec<(u16, Value)>) -> (LlmSummarizer, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let (s, budgets, _) = summarizer_recording(replies);
+        (s, budgets)
+    }
+
+    #[tokio::test]
+    async fn low_reasoning_is_dropped_once_the_provider_rejects_it() {
+        let (s, _, reasoning) = summarizer_recording(vec![
+            (400, json!({"error": "unknown parameter: reasoning"})),
+            reply(Some(FINAL), "stop"),
+            reply(Some(FINAL), "stop"),
+            reply(Some(FINAL), "stop"),
+        ]);
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        s.summarize("short", DetailLevel::Standard).await.unwrap();
+        assert_eq!(*reasoning.lock().unwrap(), vec![true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn rejected_large_budget_steps_down_and_is_remembered() {
+        // OpenAI-like provider: rejects `reasoning` and anything above 16384 completion tokens
+        let bad = (400, json!({"error": "max_tokens is too large"}));
+        let (s, budgets, reasoning) = summarizer_recording(vec![
+            bad.clone(),
+            bad.clone(),
+            reply(Some(FINAL), "stop"),
+            reply(Some(FINAL), "stop"),
+        ]);
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        assert_eq!(*budgets.lock().unwrap(), vec![32000, 32000, 16384, 16384]);
+        assert_eq!(*reasoning.lock().unwrap(), vec![true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn unrelated_rejection_does_not_disable_reasoning() {
+        let bad = (400, json!({"error": "context length exceeded"}));
+        let (s, budgets, reasoning) = summarizer_recording(vec![
+            bad.clone(),
+            bad.clone(),
+            bad.clone(),
+            bad.clone(),
+            bad.clone(),
+            reply(Some(FINAL), "stop"),
+        ]);
+        assert!(s.summarize("short", DetailLevel::Detailed).await.is_err());
+        assert_eq!(*budgets.lock().unwrap(), vec![32000, 32000, 16384, 8192, 4000]);
+        // nothing succeeded, so neither the reasoning flag nor a budget cap was learned
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        assert_eq!(budgets.lock().unwrap()[5], 32000);
+        assert!(reasoning.lock().unwrap()[5]);
     }
 
     fn long_transcript(lines: usize) -> String {
@@ -643,7 +862,7 @@ mod tests {
     #[tokio::test]
     async fn summarize_without_api_key_errors() {
         let s = LlmSummarizer::with_api(None, Box::new(HttpChat::new()), LlmConfig::default());
-        assert!(s.summarize("hi").await.unwrap_err().to_string().contains("not configured"));
+        assert!(s.summarize("hi", DetailLevel::Standard).await.unwrap_err().to_string().contains("not configured"));
     }
 
     #[tokio::test]
@@ -654,7 +873,7 @@ mod tests {
             reply(Some("c3"), "stop"),
             reply(Some(FINAL), "stop"),
         ]);
-        let m = s.summarize(&long_transcript(150)).await.unwrap();
+        let m = s.summarize(&long_transcript(150), DetailLevel::Standard).await.unwrap();
         assert_eq!(m.summary, "final");
         assert_eq!(budgets.lock().unwrap().len(), 4);
     }
@@ -667,7 +886,7 @@ mod tests {
             reply(Some("c2"), "stop"),
             reply(Some(FINAL), "stop"),
         ]);
-        s.summarize(&long_transcript(100)).await.unwrap();
+        s.summarize(&long_transcript(100), DetailLevel::Standard).await.unwrap();
         assert_eq!(&budgets.lock().unwrap()[..2], &[2000, 4000]);
     }
 
@@ -680,7 +899,7 @@ mod tests {
             reply(None, "length"),
             reply(Some(FINAL), "stop"),
         ]);
-        let m = s.summarize(&long_transcript(150)).await.unwrap();
+        let m = s.summarize(&long_transcript(150), DetailLevel::Standard).await.unwrap();
         assert_eq!(m.summary, "final");
         assert_eq!(*budgets.lock().unwrap(), vec![2000, 4000, 2000, 4000, MINUTES_MAX_TOKENS as u64]);
     }
@@ -688,11 +907,111 @@ mod tests {
     #[tokio::test]
     async fn summarize_propagates_parse_error() {
         let (s, _) = summarizer(vec![reply(Some("no json here"), "stop")]);
-        assert!(s.summarize("short").await.is_err());
+        assert!(s.summarize("short", DetailLevel::Standard).await.is_err());
     }
 
     #[test]
     fn title_is_cleaned() {
         assert_eq!(clean_title("  “季度复盘”\n"), "季度复盘");
+    }
+
+    #[test]
+    fn parse_detailed_fields_and_drop_malformed_topics() {
+        let m = parse_response(
+            r#"{"summary":"s","topics":[{"title":"排期","background":"b","discussion":"d","conclusion":"c"},"bad",{"x":1},{"title":"仅标题"}],
+               "decisions":["推迟到第15周"],"key_figures":["0.3%"],"open_questions":["待CPO确认"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            m.topics,
+            json!([
+                {"title": "排期", "background": "b", "discussion": "d", "conclusion": "c"},
+                {"title": "仅标题", "background": "", "discussion": "", "conclusion": ""}
+            ])
+        );
+        assert_eq!(m.decisions, json!(["推迟到第15周"]));
+        assert_eq!(m.key_figures, json!(["0.3%"]));
+        assert_eq!(m.open_questions, json!(["待CPO确认"]));
+    }
+
+    #[test]
+    fn parse_without_detailed_fields_yields_empty_arrays() {
+        let m = parse_response(r#"{"summary":"s","topics":"none"}"#).unwrap();
+        assert_eq!(
+            (m.topics, m.decisions, m.key_figures, m.open_questions),
+            (json!([]), json!([]), json!([]), json!([]))
+        );
+    }
+
+    #[test]
+    fn salvage_keeps_completed_topics() {
+        let m = parse_response(
+            r#"{"summary":"s","topics":[{"title":"A","background":"b","discussion":"d","conclusion":"c"},{"title":"B","discussion":"被截"#,
+        )
+        .unwrap();
+        assert_eq!(m.topics.as_array().unwrap()[0]["title"], "A");
+    }
+
+    #[test]
+    fn system_prompt_lists_fields_per_level() {
+        for en in [false, true] {
+            let detailed = prompts::system_prompt(DetailLevel::Detailed, en);
+            for field in ["\"topics\"", "\"decisions\"", "\"key_figures\"", "\"open_questions\""] {
+                assert!(detailed.contains(field), "{field} missing (en={en})");
+            }
+            for level in [DetailLevel::Concise, DetailLevel::Standard] {
+                let p = prompts::system_prompt(level, en);
+                assert!(p.contains("\"summary\"") && p.contains("\"action_items\""));
+                assert!(!p.contains("\"topics\""));
+            }
+        }
+        assert!(prompts::system_prompt(DetailLevel::Standard, false).contains("2-3 句话"));
+        assert!(prompts::system_prompt(DetailLevel::Concise, true).contains("1-2 sentences"));
+    }
+
+    #[test]
+    fn detail_level_setting_defaults_to_detailed() {
+        assert_eq!(DetailLevel::from_setting(None), DetailLevel::Detailed);
+        assert_eq!(DetailLevel::from_setting(Some("")), DetailLevel::Detailed);
+        assert_eq!(DetailLevel::from_setting(Some("standard")), DetailLevel::Standard);
+        assert_eq!(DetailLevel::parse("bogus"), None);
+    }
+
+    #[tokio::test]
+    async fn detailed_minutes_retry_only_without_usable_content() {
+        let (s, budgets) = summarizer(vec![reply(None, "length"), reply(Some(FINAL), "stop")]);
+        let m = s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        assert_eq!(m.summary, "final");
+        assert_eq!(*budgets.lock().unwrap(), vec![32000, 64000]);
+
+        // truncated-but-salvageable output is kept without a retry
+        let (s, budgets) = summarizer(vec![reply(
+            Some(r#"{"summary": "partial", "decisions": ["d"], "topics": [{"title": "A"}, {"title": "被截"#),
+            "length",
+        )]);
+        let m = s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        assert_eq!((m.summary.as_str(), m.decisions.clone()), ("partial", json!(["d"])));
+        assert_eq!(budgets.lock().unwrap().len(), 1);
+
+        // other levels keep the old behaviour (no retry)
+        let (s, budgets) = summarizer(vec![reply(None, "length")]);
+        assert!(s.summarize("short", DetailLevel::Standard).await.is_err());
+        assert_eq!(*budgets.lock().unwrap(), vec![MINUTES_MAX_TOKENS as u64]);
+    }
+
+    #[tokio::test]
+    async fn detailed_level_uses_larger_budgets() {
+        let (s, budgets) = summarizer(vec![reply(Some(FINAL), "stop")]);
+        s.summarize("short", DetailLevel::Detailed).await.unwrap();
+        assert_eq!(*budgets.lock().unwrap(), vec![DETAILED_MINUTES_MAX_TOKENS as u64]);
+
+        let (s, budgets) = summarizer(vec![
+            reply(None, "length"),
+            reply(Some("c1"), "stop"),
+            reply(Some("c2"), "stop"),
+            reply(Some(FINAL), "stop"),
+        ]);
+        s.summarize(&long_transcript(100), DetailLevel::Detailed).await.unwrap();
+        assert_eq!(*budgets.lock().unwrap(), vec![3000, 6000, 3000, DETAILED_MINUTES_MAX_TOKENS as u64]);
     }
 }

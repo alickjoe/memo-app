@@ -65,7 +65,7 @@ Same as the Python version except the system endpoints:
 | GET | `/api/audio/devices` · POST `/api/audio/scan-devices` · GET `/api/audio/signal-status` | devices / signal scan / live RMS |
 | POST | `/api/record/start` · `stop` · `pause` · `resume` · `switch-device` | recording control |
 | GET/PUT/DELETE | `/api/meetings`, `/api/meetings/{id}` | list, detail, rename, delete |
-| POST | `/api/meetings/{id}/regenerate`, `/retranscribe` | regenerate minutes / re-transcribe |
+| POST | `/api/meetings/{id}/regenerate`, `/retranscribe` | regenerate minutes (optional body `{"detail_level": "concise" \| "standard" \| "detailed"}`, this run only) / re-transcribe |
 | POST | `/api/import/audio` | import a WAV file |
 | GET/PUT | `/api/settings` | settings (values stored with Python `str()` semantics, e.g. `True`, `15.0`) |
 | GET | `/api/system/engine-status` | **new**: `vad_engine` (silero/energy), `vad_error`, `diarization_available`, `diarization_error`, `diarization_enabled` |
@@ -95,7 +95,7 @@ cargo test
 ```
 
 - Unit tests: STT validation and sentence splitting, LLM parsing/salvage/chunk retry/fallback, VAD hysteresis, mel + voiceprint parity with the Python reference, online clustering, AHC, recluster DB rewrite, WAV I/O, device fallback and switch notifications, config loading.
-- `tests/api.rs` integration tests: recording API, settings, engine status, eight segmentation scenarios (including short-fragment merging and minimum segment length), WebSocket message format, task failure feedback, startup watchdog, re-transcription versions and stage events, automatic post-recording refinement and its fallback, meeting CRUD.
+- `tests/api.rs` integration tests: recording API, settings, engine status, eight segmentation scenarios (including short-fragment merging and minimum segment length), WebSocket message format, task failure feedback, startup watchdog, re-transcription versions and stage events, automatic post-recording refinement and its fallback, background task status (`task` field), minutes detail levels and new sections, meeting CRUD.
 - The Windows-only WASAPI code is linted and tested on `windows-latest` by the Build & Release workflow (`cargo clippy` + `cargo test`).
 
 ## 8. Development Tips
@@ -118,3 +118,11 @@ With short pauses (e.g. `silence_frames=3`, `hangover_frames=1`, about 0.4 s) th
 | Regenerate minutes | `/regenerate` uses only the latest transcript version instead of mixing versions |
 
 Refinement pushes the same `retranscribe_stage` / `retranscribe_done` events as a manual re-transcription; the meeting page shows a "Refining the transcript from the full recording" banner from them.
+
+## 10. Task Status and Minutes Detail (v2.2)
+
+See [spec-task-status-and-minutes-detail.en.md](./spec-task-status-and-minutes-detail.en.md). In short:
+
+- `AppState.tasks` (in memory) tracks the running background task of each meeting; `GET /api/meetings/{id}` returns `task: {kind, stage, version, started_at}` (`null` when idle), which the meeting page uses to restore its banner.
+- Setting key `llm_minutes_detail`: `concise` / `standard` / `detailed`, defaulting to `detailed`. The `minutes` table gains `topics`, `decisions`, `key_figures`, `open_questions` and `detail_level` columns (idempotent migration).
+- Detailed minutes use a 32000-token budget with one 64000 retry when no usable content comes back; long-text chunking no longer has a cap.
