@@ -16,4 +16,4 @@ trigger: always_on
 ## 验证证据
 
 - 会话日志中出现 `npm run precommit` 命令及其输出（lint 通过 + typecheck 通过）
-- 若修改涉及 Python 后端，额外运行 `cd backend; ruff check backend/` 确认无静态检查错误
+- 若修改涉及 Rust 后端（`backend/`），额外运行 `cd backend; cargo fmt --all -- --check; cargo clippy --all-targets -- -D warnings; cargo test` 确认全部通过

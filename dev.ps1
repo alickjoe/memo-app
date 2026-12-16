@@ -1,59 +1,43 @@
-# Memo App - One-click dev environment launcher (venv)
-# Usage: .\dev.ps1 [-BackendOnly] [-FrontendOnly]
+# Memo App - One-click dev environment launcher (Rust backend + Electron)
+# Usage: .\dev.ps1 [-BackendOnly] [-FrontendOnly] [-Release]
 param(
     [switch]$BackendOnly,
-    [switch]$FrontendOnly
+    [switch]$FrontendOnly,
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$venvPython = "$root\.venv\Scripts\python.exe"
+$manifest = "$root\backend\Cargo.toml"
+$profileDir = if ($Release) { "release" } else { "debug" }
+$backendExe = "$root\backend\target\$profileDir\backend.exe"
 
-# ========== 1. Ensure venv exists ==========
-if (-not (Test-Path $venvPython)) {
-    Write-Host "[...] Creating Python venv..." -ForegroundColor Yellow
-    $systemPython = (Get-Command python -ErrorAction SilentlyContinue).Source
-    if (-not $systemPython) {
-        Write-Error "Python not found. Please install Python 3.11+ and add to PATH."
-        exit 1
-    }
-    & $systemPython -m venv "$root\.venv" 2>&1
-    if (-not (Test-Path $venvPython)) {
-        Write-Error "Failed to create venv."
-        exit 1
-    }
-    Write-Host "[OK]  Venv created" -ForegroundColor Green
-}
-
-# ========== 2. Install/verify dependencies ==========
-$sitePkgs = "$root\.venv\Lib\site-packages"
-if (-not (Test-Path (Join-Path $sitePkgs "fastapi"))) {
-    Write-Host "[...] Installing Python dependencies..." -ForegroundColor Yellow
-    & $venvPython -m pip install -r "$root\backend\requirements.txt" -q 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Failed to install dependencies. Check network and try again."
-        exit 1
-    }
-    Write-Host "[OK]  Dependencies installed" -ForegroundColor Green
-    # 声纹引擎（说话人识别，容错：--no-deps 规避 webrtcvad 编译；失败仅降级）
-    & $venvPython -m pip install --no-deps -q "Resemblyzer==0.1.4" 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK]  Voiceprint engine (Resemblyzer) installed" -ForegroundColor Green
-    } else {
-        Write-Host "[WARN] Resemblyzer not installed - speaker identification will use sequential labels" -ForegroundColor Yellow
-    }
-} else {
-    Write-Host "[OK]  Dependencies already installed" -ForegroundColor Green
-}
-
-Write-Host "[OK]  Python: $(& $venvPython --version)" -ForegroundColor DarkGray
-
-# ========== 3. Start Backend ==========
+# ========== 1. Ensure Rust toolchain ==========
 if (-not $FrontendOnly) {
-    Write-Host "[...] Starting Python backend (http://127.0.0.1:8765)" -ForegroundColor Cyan
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Error "cargo not found. Install Rust from https://rustup.rs (MSVC toolchain) and reopen the terminal."
+        exit 1
+    }
+    Write-Host "[OK]  $(cargo --version)" -ForegroundColor DarkGray
+
+    # ========== 2. Build backend ==========
+    Write-Host "[...] Building Rust backend ($profileDir)..." -ForegroundColor Yellow
+    if ($Release) {
+        cargo build --release --manifest-path $manifest
+    } else {
+        cargo build --manifest-path $manifest
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Backend build failed."
+        exit 1
+    }
+    Write-Host "[OK]  Backend built: $backendExe" -ForegroundColor Green
+
+    # ========== 3. Start Backend ==========
+    Write-Host "[...] Starting Rust backend (http://127.0.0.1:8765)" -ForegroundColor Cyan
     $env:BACKEND_PORT = "8765"
-    Start-Process -FilePath $venvPython -ArgumentList "$root\backend\main.py" -NoNewWindow
-    Start-Sleep -Seconds 2
+    Start-Process -FilePath $backendExe -NoNewWindow
+    Start-Sleep -Seconds 1
 }
 
 # ========== 4. Start Frontend ==========

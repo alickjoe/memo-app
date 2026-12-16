@@ -19,13 +19,6 @@ extraResources:
     to: backend/
     filter:
       - "**/*"
-  - from: backend/
-    to: backend/
-    filter:
-      - "**/*.py"
-      - "requirements.txt"
-  - from: build/install-torch.ps1
-    to: install-torch.ps1
 
 asar: true
 asarUnpack:

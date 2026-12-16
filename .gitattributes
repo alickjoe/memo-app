@@ -1,0 +1,5 @@
+# Binary assets must never be touched by line-ending normalisation
+*.onnx binary
+*.wav binary
+*.ico binary
+*.png binary

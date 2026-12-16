@@ -8,11 +8,6 @@ const mockElectronAPI = {
   showMainWindow: vi.fn(),
   onTrayStartRecording: vi.fn(),
   removeTrayStartRecordingListener: vi.fn(),
-  getBackendMode: vi.fn().mockResolvedValue('source'),
-  installTorch: vi.fn(),
-  restartBackend: vi.fn(),
-  getPythonInfo: vi.fn().mockResolvedValue({ source: 'none', path: null }),
-  uninstallManagedPython: vi.fn(),
 }
 
 Object.defineProperty(window, 'electronAPI', {

@@ -1,5 +1,9 @@
 # Spec：重新生成纪要 / 重新转写的任务反馈与进度状态
 
+[中文](./spec-task-feedback.md) | [English](./spec-task-feedback.en.md)
+
+> **实现说明（v2 Rust 后端）**：本文档写于 Python 后端时期。后端已迁移到 Rust，功能与接口保持不变，文中提到的 Python 文件对应关系见 [Rust 后端迁移说明](./rust-backend.md)：`backend/main.py` 的 regenerate 端点、`GET /api/meetings/{id}`、`lifespan` 启动看门狗 → `backend/src/routes.rs`、`backend/src/state.rs`；`generate_minutes`、`_do_retranscribe`、`_run_retranscribe_sync` → `backend/src/pipeline.rs`；`backend/storage/db.py`（`error_message` / `language` 列幂等迁移）→ `backend/src/db.rs`；`backend/llm/summarizer.py` → `backend/src/llm/summarizer.rs`；后端 pytest 用例 → 模块内 Rust 单元测试与 `backend/tests/api.rs`。文中的「pytest / ruff」现对应 `cargo test` / `cargo clippy` / `cargo fmt`；前端部分不受影响。
+
 状态：**已确认**（2026-10-13 确认：方案实施 + 启动看门狗 + 完成后发 v1.3.3；追加纪要标题语言问题一并修复）
 
 ---

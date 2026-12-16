@@ -1,5 +1,9 @@
 # Spec：基于声纹嵌入（音色）的说话人识别重构
 
+[中文](./spec-speaker-diarization.md) | [English](./spec-speaker-diarization.en.md)
+
+> **实现说明（v2 Rust 后端）**：本文档写于 Python 后端时期。后端已迁移到 Rust，功能与接口保持不变，文中提到的 Python 文件对应关系见 [Rust 后端迁移说明](./rust-backend.md)：`backend/diarization/embedding.py` / `speaker.py` / `recluster.py` → `backend/src/diarization/embedding.rs` / `speaker.rs` / `recluster.rs`；`backend/audio/vad.py` → `backend/src/audio/vad.rs`；`backend/audio/capture.py` → `backend/src/audio/capture.rs`；`backend/main.py` 集成点（`_transcribe_segment()`、`process_audio_pipeline()`、`_run_retranscribe_sync()`、`process_imported_audio()`）→ `backend/src/pipeline.rs`、`backend/src/state.rs`，`diarization_*` 配置 → `backend/src/config.rs`（`DiarizationConfig`）；`backend/storage/db.py` → `backend/src/db.rs`；`backend/tests/test_diarization.py`（pytest）→ 模块内 Rust 单元测试（`cargo test`）。**运行时不再安装 PyTorch / torchaudio / Resemblyzer**：Resemblyzer GE2E 声纹编码器与 Silero VAD 均以 ONNX 模型随应用内置（`backend/models/voice_encoder.onnx`、`backend/models/silero_vad.onnx`），通过 ONNX Runtime（`ort` crate）推理；文中的 torch/Resemblyzer 自动安装链路（dev.ps1 与 electron python-bridge 的安装步骤、webrtcvad/librosa/scipy 桩、PyInstaller 排除模块、requirements.txt 的 win32 marker）均已移除，`electron/python-bridge.ts` 已由 `electron/backend-bridge.ts` 取代，`/api/system/torch-status`、`install-torch`、`install-resemblyzer`、`backend-mode` 端点合并为 `GET /api/system/engine-status`。降级逻辑保留，触发条件由「torch 不可用」变为「ONNX 模型 / 运行时加载失败」。文中的「pytest / ruff」现对应 `cargo test` / `cargo clippy` / `cargo fmt`。
+
 状态：**已确认并实施**（2026-10-09 用户确认四项：Resemblyzer 选型 / 开启重聚类 / Phase 2 暂缓 / spec 其余内容）
 
 实施过程中的关键调整（相对原 spec）：
